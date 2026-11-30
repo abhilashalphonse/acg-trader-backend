@@ -15,6 +15,20 @@ function freezeHolidays(value) {
   return Object.freeze((Array.isArray(value) ? value : []).map(String));
 }
 
+// Persisted date-specific holiday schedules must reach every runtime consumer:
+// chart history, live candle creation, session/quote status and order gates.
+// The catalog and Mongo document already contain these; dropping them here
+// silently replaced early-close windows with ordinary weekly trading hours.
+function freezeSessionOverrides(value) {
+  return Object.freeze((Array.isArray(value) ? value : []).filter(item =>
+    /^\d{4}-\d{2}-\d{2}$/.test(String(item?.date || ''))
+  ).map(item => Object.freeze({
+    date: String(item.date),
+    closed: Boolean(item.closed),
+    sessions: freezeSessions(item.sessions),
+  })));
+}
+
 class InstrumentRegistry {
   constructor({ symbols, defaultMaxQuoteAgeMs, logger }) {
     this.symbols = symbols.map(normalizeSymbol);
@@ -57,6 +71,8 @@ class InstrumentRegistry {
         quoteCurrency: null,
         tradingSessions: Object.freeze([]),
         tradingHolidays: Object.freeze([]),
+        sessionOverrides: Object.freeze([]),
+        scheduleVersion: 1,
         timezone: 'UTC',
         softQuoteAgeMs: Math.max(1000, Math.round(this.defaultMaxQuoteAgeMs * 0.4)),
         maxQuoteAgeMs: this.defaultMaxQuoteAgeMs,
@@ -97,6 +113,8 @@ class InstrumentRegistry {
       quoteCurrency: doc.quoteCurrency || null,
       tradingSessions: freezeSessions(doc.tradingSessions),
       tradingHolidays: freezeHolidays(doc.tradingHolidays),
+      sessionOverrides: freezeSessionOverrides(doc.sessionOverrides),
+      scheduleVersion: Number.isInteger(Number(doc.scheduleVersion)) ? Number(doc.scheduleVersion) : 1,
       timezone: String(doc.timezone || 'UTC'),
       softQuoteAgeMs: Math.min(
         Number(doc.maxQuoteAgeMs) || this.defaultMaxQuoteAgeMs,
