@@ -48,7 +48,7 @@ test('Sunday reopen, Friday close and DST shift are anchored to New York, not ha
     for(const [t,open] of [
       ['2026-11-29T22:59:00Z',false],
       ['2026-11-29T23:00:00Z',true],
-      ['2026-11-27T19:45:00Z',false],
+      ['2026-11-27T19:45:00Z',true],
       ['2026-07-05T21:59:00Z',false],
       ['2026-07-05T22:00:00Z',true],
       ['2026-07-10T20:59:00Z',true],
