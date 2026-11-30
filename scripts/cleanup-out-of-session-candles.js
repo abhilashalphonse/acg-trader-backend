@@ -32,7 +32,7 @@ function expectedCandidates() {
   const value = process.argv.find(item => item.startsWith('--expected-candidates='));
   if (!value) return null;
   const raw = value.split('=')[1];
-  if (!/^\\d+$/.test(raw)) throw new Error('Expected candidate count must be a nonnegative integer');
+  if (!/^\d+$/.test(raw)) throw new Error('Expected candidate count must be a nonnegative integer');
   return Number(raw);
 }
 
@@ -100,9 +100,7 @@ async function main() {
       const byBucket = {};
       let scanned = 0;
       let candidates = 0;
-      let deleted = 0;
       let boundaryOverlapsPreserved = 0;
-      let pendingDeleteIds = [];
       const sampleCandidates = [];
       const samplePreservedBoundaryCandles = [];
 
@@ -164,7 +162,6 @@ async function main() {
         summary.bySymbol[instrument.symbol] = {
           scanned,
           candidates,
-          deleted,
           boundaryOverlapsPreserved,
           timezone: instrument.timezone || 'UTC',
           byTimeframeAndSource: byBucket,
@@ -174,7 +171,7 @@ async function main() {
       }
 
       process.stdout.write(
-        `${instrument.symbol}: scanned=${scanned} fullyClosed=${candidates} boundaryPreserved=${boundaryOverlapsPreserved}${apply ? ` deleted=${deleted}` : ''}\n`,
+        `${instrument.symbol}: scanned=${scanned} fullyClosed=${candidates} boundaryPreserved=${boundaryOverlapsPreserved}\n`,
       );
     }
 
@@ -186,7 +183,6 @@ async function main() {
       for (let index = 0; index < allCandidateIds.length; index += BATCH_SIZE) {
         summary.deletedCandles += await deleteIds(allCandidateIds.slice(index, index + BATCH_SIZE));
       }
-      for (const entry of Object.values(summary.bySymbol)) entry.deleted = null;
     }
     console.log(JSON.stringify(summary, null, 2));
     if (!apply) {
