@@ -148,7 +148,7 @@ class MarketHistoryService {
       : null;
     const calendarInstrument = historyCalendarInstrument(this.instrumentRegistry, canonical);
     const rows = await this.#loadLocal(canonical, timeframe, fetchLimit, cursor);
-    const filteredLocalRows = filterBarsToTradingSession(
+    let filteredLocalRows = filterBarsToTradingSession(
       rows.map(row => ({ ...row, openTimeMs: new Date(row.openTime).getTime() })),
       calendarInstrument,
       timeframe,
@@ -252,6 +252,19 @@ class MarketHistoryService {
       }
     }
 
+    // Only expand Mongo history on a genuine provider fallback when the
+    // initial page was exhausted by closed-session bars. Avoid an expensive
+    // 72-hour scan on every ordinary live history request.
+    if (calendarInstrument && rows.length >= fetchLimit && filteredLocalRows.length < safeLimit) {
+      const expandedLimit = providerFetchLimitForSession(calendarInstrument,timeframe,fetchLimit,'twelve-data');
+      if (expandedLimit > fetchLimit) {
+        const deeperRows = await this.#loadLocal(canonical,timeframe,expandedLimit,cursor);
+        filteredLocalRows = filterBarsToTradingSession(
+          deeperRows.map(row=>({...row,openTimeMs:new Date(row.openTime).getTime()})),
+          calendarInstrument,timeframe,
+        );
+      }
+    }
     const orderedLocal = filteredLocalRows.reverse();
     const hasMore = orderedLocal.length > safeLimit;
     const localBars = orderedLocal.slice(-safeLimit);
