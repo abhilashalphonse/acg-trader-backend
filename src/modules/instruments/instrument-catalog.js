@@ -1,5 +1,7 @@
 'use strict';
 
+const { holidaySessionOverrides } = require('./holiday-session-overrides');
+
 // ACG-owned simulated CFD product universe.
 // Twelve Data is the market-data provider; these are ACG execution/product
 // specifications and must not be treated as universal broker contract terms.
@@ -478,7 +480,7 @@ function baseSpec({
   digits, tickSize, pipSize, contractSize, minVolume = '0.01', maxVolume = '100',
   volumeStep = '0.01', marginRate = null,
   commissionPerLotPerSide = '0', commissionRate = '0', spreadProfile = null,
-  fixedPoints = '10', tradingSessions = [],
+  fixedPoints = '10', tradingSessions = [], sessionOverrides = [],
   timezone = 'UTC', providerSymbol, softQuoteAgeMs = 10000, maxQuoteAgeMs = 30000,
 }) {
   const spread = spreadProfile || dynamicSpread(Number(fixedPoints || 0));
@@ -492,7 +494,8 @@ function baseSpec({
     commissionRate,
     swapLong: '0', swapShort: '0',
     spread,
-    tradingSessions, tradingHolidays: Object.freeze([]), timezone,
+    tradingSessions, tradingHolidays: Object.freeze([]),
+    ...(sessionOverrides.length ? { sessionOverrides } : {}), timezone,
     providerMappings: Object.freeze({ twelveData: providerSymbol }),
     softQuoteAgeMs, maxQuoteAgeMs, chartEnabled: true, executionEnabled: false, status: 'ACTIVE',
   });
@@ -526,6 +529,7 @@ function commoditySpec(spec) {
     commissionPerLotPerSide: spec.assetClass === 'METAL' ? '2.5' : '0',
     spreadProfile: commoditySpreadProfile(spec),
     providerSymbol: spec.providerSymbol, tradingSessions: FX_WEEK,
+    sessionOverrides: holidaySessionOverrides(spec.symbol),
     softQuoteAgeMs: spec.assetClass === 'OTHER' ? 15000 : 10000,
     maxQuoteAgeMs: spec.assetClass === 'OTHER' ? 60000 : 35000,
   });
