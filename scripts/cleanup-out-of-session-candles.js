@@ -17,6 +17,25 @@ function requestedSymbols() {
   return symbols.length ? new Set(symbols) : null;
 }
 
+function utcArg(name) {
+  const match = process.argv.find(value => value.startsWith(`--${name}=`));
+  if (!match) return null;
+  const value = match.slice(name.length + 3);
+  const timeMs = Date.parse(value);
+  if (!Number.isFinite(timeMs) || !/Z$/.test(value)) {
+    throw new Error(`--${name} must be a valid ISO-8601 UTC timestamp ending Z`);
+  }
+  return new Date(timeMs);
+}
+
+function expectedCandidates() {
+  const value = process.argv.find(item => item.startsWith('--expected-candidates='));
+  if (!value) return null;
+  const raw = value.split('=')[1];
+  if (!/^\\d+$/.test(raw)) throw new Error('Expected candidate count must be a nonnegative integer');
+  return Number(raw);
+}
+
 function summaryKey(row) {
   return `${row.timeframe || 'unknown'}:${row.source || 'unknown'}`;
 }
@@ -38,6 +57,17 @@ async function deleteIds(ids) {
 async function main() {
   const apply = process.argv.includes('--apply');
   const symbols = requestedSymbols();
+  const from = utcArg('from');
+  const to = utcArg('to');
+  const expected = expectedCandidates();
+  if ((from && !to) || (!from && to) || (from && from >= to)) {
+    throw new Error('Provide both --from and --to in increasing UTC order');
+  }
+  if (apply && (!symbols || !from || !to || expected === null
+    || to.getTime() - from.getTime() > 4 * 24 * 60 * 60 * 1000
+    || symbols.size > 3)) {
+    throw new Error('APPLY requires <=3 --symbols, <=4-day --from/--to and matching --expected-candidates; run a dry-run and verify backups first');
+  }
   const uri = String(process.env.MONGODB_URI || '').trim();
   if (!uri) throw new Error('MONGODB_URI is required');
 
@@ -57,8 +87,11 @@ async function main() {
       outOfSessionCandles: 0,
       deletedCandles: 0,
       bySymbol: {},
+      from: from?.toISOString() || null,
+      to: to?.toISOString() || null,
     };
 
+    const allCandidateIds = [];
     for (const instrument of instruments) {
       // Historical cleanup is based on the configured calendar, not the
       // instrument's current operational status. A presently HALTED symbol
@@ -73,7 +106,10 @@ async function main() {
       const sampleCandidates = [];
       const samplePreservedBoundaryCandles = [];
 
-      const cursor = Candle.find({ symbol: instrument.symbol })
+      const cursor = Candle.find({
+        symbol: instrument.symbol,
+        ...(from ? { openTime: { $gte: from, $lt: to } } : {}),
+      })
         .select('_id openTime closeTime timeframe source synthetic')
         .sort({ _id: 1 })
         .lean()
@@ -113,22 +149,16 @@ async function main() {
           });
         }
 
+        // First pass is strictly read-only, even for --apply. Candidate totals
+        // must be compared to the independently reviewed dry-run count first.
         if (apply) {
-          pendingDeleteIds.push(row._id);
-          if (pendingDeleteIds.length >= BATCH_SIZE) {
-            const removed = await deleteIds(pendingDeleteIds);
-            deleted += removed;
-            summary.deletedCandles += removed;
-            pendingDeleteIds = [];
+          allCandidateIds.push(row._id);
+          if (allCandidateIds.length > 50000) {
+            throw new Error('Cleanup exceeds 50,000 candidates; narrow the time range');
           }
         }
       }
 
-      if (apply && pendingDeleteIds.length) {
-        const removed = await deleteIds(pendingDeleteIds);
-        deleted += removed;
-        summary.deletedCandles += removed;
-      }
 
       if (candidates > 0) {
         summary.bySymbol[instrument.symbol] = {
@@ -148,6 +178,16 @@ async function main() {
       );
     }
 
+    if (apply) {
+      if (summary.outOfSessionCandles !== expected) {
+        throw new Error(`APPLY refused: expected ${expected} candidates, but found ${summary.outOfSessionCandles}. No records changed.`);
+      }
+      // Only fully out-of-session bars in the narrow audited date window.
+      for (let index = 0; index < allCandidateIds.length; index += BATCH_SIZE) {
+        summary.deletedCandles += await deleteIds(allCandidateIds.slice(index, index + BATCH_SIZE));
+      }
+      for (const entry of Object.values(summary.bySymbol)) entry.deleted = null;
+    }
     console.log(JSON.stringify(summary, null, 2));
     if (!apply) {
       console.log('Dry run only. Re-run with --apply after reviewing the candidate counts.');
