@@ -147,8 +147,7 @@ class MarketHistoryService {
       ? Math.trunc(Number(beforeMs))
       : null;
     const calendarInstrument = historyCalendarInstrument(this.instrumentRegistry, canonical);
-    const localFetchLimit = providerFetchLimitForSession(calendarInstrument,timeframe,fetchLimit,'twelve-data');
-    const rows = await this.#loadLocal(canonical, timeframe, localFetchLimit, cursor);
+    const rows = await this.#loadLocal(canonical, timeframe, fetchLimit, cursor);
     const filteredLocalRows = filterBarsToTradingSession(
       rows.map(row => ({ ...row, openTimeMs: new Date(row.openTime).getTime() })),
       calendarInstrument,
