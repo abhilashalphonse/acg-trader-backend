@@ -4,6 +4,7 @@ const express = require('express');
 const { AppError } = require('../../shared/errors/app-error');
 const { requireTraderSession } = require('../auth/auth.middleware');
 const { normalizeSymbol, clampInteger, resolveCandleVolume } = require('./market.utils');
+const { filterBarsToTradingSession } = require('./history.service');
 
 function createMarketRouter(runtime, authService = null) {
   const router = express.Router();
@@ -122,6 +123,12 @@ function createMarketRouter(runtime, authService = null) {
       }
     }
 
+    // The in-memory lastClosed/current overlay can predate a schedule update.
+    // Always validate the final REST response, not only persisted/provider rows.
+    const rawInstrument = runtime.instrumentRegistry?.get?.(symbol) || null;
+    const calendarInstrument = rawInstrument?.tradingSessions?.length
+      ? {...rawInstrument, status:'ACTIVE'} : null;
+    candles = filterBarsToTradingSession(candles,calendarInstrument,timeframe);
     const nextBefore = candles.length ? Number(candles[0].openTimeMs) : page.nextBefore;
     res.setHeader('Cache-Control', 'no-store');
     res.json({

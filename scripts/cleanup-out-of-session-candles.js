@@ -36,8 +36,13 @@ function expectedCandidates() {
   return Number(raw);
 }
 
-function summaryKey(row) {
-  return `${row.timeframe || 'unknown'}:${row.source || 'unknown'}`;
+function summaryKey(row, reason) {
+  return `${reason}:${row.timeframe || 'unknown'}:${row.source || 'unknown'}`;
+}
+
+function legacyCommoditySynthetic(row, instrument) {
+  return ['METAL','ENERGY','OTHER'].includes(String(instrument?.assetClass || '').toUpperCase())
+    && (row?.synthetic === true || row?.source === 'SYNTHETIC');
 }
 
 function candleCloseTimeMs(row, openTimeMs) {
@@ -75,7 +80,7 @@ async function main() {
 
   try {
     const docs = await Instrument.find(symbols ? { symbol: { $in: [...symbols] } } : {})
-      .select('symbol status timezone tradingSessions tradingHolidays sessionOverrides')
+      .select('symbol assetClass status timezone tradingSessions tradingHolidays sessionOverrides')
       .sort({ symbol: 1 })
       .lean();
 
@@ -85,6 +90,8 @@ async function main() {
       instrumentsScanned: instruments.length,
       candlesScanned: 0,
       outOfSessionCandles: 0,
+      syntheticCommodityCandles: 0,
+      cleanupCandidates: 0,
       deletedCandles: 0,
       bySymbol: {},
       from: from?.toISOString() || null,
@@ -118,10 +125,13 @@ async function main() {
         summary.candlesScanned += 1;
 
         const openTimeMs = new Date(row.openTime).getTime();
-        if (!Number.isFinite(openTimeMs) || isInstrumentSessionOpen(calendarInstrument, openTimeMs)) continue;
-
+        if (!Number.isFinite(openTimeMs)) continue;
         const closeTimeMs = candleCloseTimeMs(row, openTimeMs);
-        if (candleOverlapsInstrumentSession(calendarInstrument, openTimeMs, closeTimeMs)) {
+        const synthetic = legacyCommoditySynthetic(row, calendarInstrument);
+        const fullyClosed = !candleOverlapsInstrumentSession(calendarInstrument, openTimeMs, closeTimeMs);
+        // Reevaluate every bar against the same calendar as the chart REST
+        // path. A genuine constant-price candle inside an open session is safe.
+        if (!synthetic && !fullyClosed && !isInstrumentSessionOpen(calendarInstrument, openTimeMs)) {
           boundaryOverlapsPreserved += 1;
           if (samplePreservedBoundaryCandles.length < 5) {
             samplePreservedBoundaryCandles.push({
@@ -133,15 +143,20 @@ async function main() {
           }
           continue;
         }
+        if (!synthetic && !fullyClosed) continue;
 
+        const reason = synthetic ? 'LEGACY_SYNTHETIC' : 'FULLY_CLOSED';
         candidates += 1;
-        summary.outOfSessionCandles += 1;
-        const key = summaryKey(row);
+        summary.cleanupCandidates += 1;
+        if (synthetic) summary.syntheticCommodityCandles += 1;
+        else summary.outOfSessionCandles += 1;
+        const key = summaryKey(row,reason);
         byBucket[key] = (byBucket[key] || 0) + 1;
         if (sampleCandidates.length < 8) {
           sampleCandidates.push({
             timeframe: row.timeframe,
             source: row.source || null,
+            reason,
             openTime: new Date(openTimeMs).toISOString(),
             closeTime: Number.isFinite(closeTimeMs) ? new Date(closeTimeMs).toISOString() : null,
           });
@@ -176,8 +191,8 @@ async function main() {
     }
 
     if (apply) {
-      if (summary.outOfSessionCandles !== expected) {
-        throw new Error(`APPLY refused: expected ${expected} candidates, but found ${summary.outOfSessionCandles}. No records changed.`);
+      if (summary.cleanupCandidates !== expected) {
+        throw new Error(`APPLY refused: expected ${expected} candidates, but found ${summary.cleanupCandidates}. No records changed.`);
       }
       // Only fully out-of-session bars in the narrow audited date window.
       for (let index = 0; index < allCandidateIds.length; index += BATCH_SIZE) {
@@ -200,4 +215,4 @@ if (require.main === module) {
   });
 }
 
-module.exports = { candleCloseTimeMs, candleOverlapsOpenSession: candleOverlapsInstrumentSession };
+module.exports = { candleCloseTimeMs, candleOverlapsOpenSession: candleOverlapsInstrumentSession, legacyCommoditySynthetic };

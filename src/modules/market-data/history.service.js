@@ -11,6 +11,7 @@ const { normalizeSymbol, serializeCandle, clampInteger } = require('./market.uti
 const { AppError } = require('../../shared/errors/app-error');
 const { ProviderHistoryCache } = require('./history-cache');
 const { candleOverlapsInstrumentSession } = require('../instruments/session-calendar');
+const { scheduleHash } = require('../instruments/schedule-identity');
 
 function historyCalendarInstrument(instrumentRegistry, symbol) {
   const instrument = instrumentRegistry?.get?.(symbol) || null;
@@ -36,7 +37,11 @@ function filterBarsToTradingSession(bars, instrument, timeframe) {
   if (!instrument) return Array.isArray(bars) ? bars : [];
   const stepMs = TIMEFRAME_MS[timeframe];
   if (!Number.isFinite(stepMs) || stepMs <= 0) return Array.isArray(bars) ? bars : [];
+  const commodity = ['METAL','ENERGY','OTHER'].includes(String(instrument.assetClass || '').toUpperCase());
   return (Array.isArray(bars) ? bars : []).filter(bar => {
+    // Legacy synthetic OHLC rows from before the commodity repair are never
+    // valid observations, including for instruments with unverified sessions.
+    if (commodity && (bar?.synthetic === true || bar?.source === 'SYNTHETIC')) return false;
     const openTimeMs = Number(bar?.openTimeMs ?? new Date(bar?.openTime).getTime());
     if (!Number.isFinite(openTimeMs)) return false;
     return candleOverlapsInstrumentSession(instrument, openTimeMs, openTimeMs + stepMs);
@@ -143,7 +148,7 @@ class MarketHistoryService {
       : null;
     const calendarInstrument = historyCalendarInstrument(this.instrumentRegistry, canonical);
     const rows = await this.#loadLocal(canonical, timeframe, fetchLimit, cursor);
-    const filteredLocalRows = filterBarsToTradingSession(
+    let filteredLocalRows = filterBarsToTradingSession(
       rows.map(row => ({ ...row, openTimeMs: new Date(row.openTime).getTime() })),
       calendarInstrument,
       timeframe,
@@ -157,7 +162,7 @@ class MarketHistoryService {
         const providerSymbol = this.instrumentRegistry.providerSymbol(canonical);
         const cursorKey = cursor == null ? 'latest' : String(cursor);
         const providerBars = await this.historyCache.getOrLoad({
-          key: `${provider}:${providerSymbol}:${timeframe}:${cursorKey}`,
+          key: `${provider}:${providerSymbol}:${timeframe}:${cursorKey}:calendar=${calendarInstrument ? scheduleHash(calendarInstrument) : 'none'}`,
           timeframe,
           limit: fetchLimit,
           load: async () => {
@@ -247,6 +252,19 @@ class MarketHistoryService {
       }
     }
 
+    // Only expand Mongo history on a genuine provider fallback when the
+    // initial page was exhausted by closed-session bars. Avoid an expensive
+    // 72-hour scan on every ordinary live history request.
+    if (calendarInstrument && rows.length >= fetchLimit && filteredLocalRows.length < safeLimit) {
+      const expandedLimit = providerFetchLimitForSession(calendarInstrument,timeframe,fetchLimit,'twelve-data');
+      if (expandedLimit > fetchLimit) {
+        const deeperRows = await this.#loadLocal(canonical,timeframe,expandedLimit,cursor);
+        filteredLocalRows = filterBarsToTradingSession(
+          deeperRows.map(row=>({...row,openTimeMs:new Date(row.openTime).getTime()})),
+          calendarInstrument,timeframe,
+        );
+      }
+    }
     const orderedLocal = filteredLocalRows.reverse();
     const hasMore = orderedLocal.length > safeLimit;
     const localBars = orderedLocal.slice(-safeLimit);
@@ -352,4 +370,4 @@ class MarketHistoryService {
 
 }
 
-module.exports = { MarketHistoryService, chooseVolumeMode };
+module.exports = { MarketHistoryService, chooseVolumeMode, filterBarsToTradingSession };

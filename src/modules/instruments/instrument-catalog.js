@@ -1,6 +1,7 @@
 'use strict';
 
 const { holidaySessionOverrides } = require('./holiday-session-overrides');
+const { commoditySessionProfile } = require('./commodity-session-profiles');
 
 // ACG-owned simulated CFD product universe.
 // Twelve Data is the market-data provider; these are ACG execution/product
@@ -520,6 +521,7 @@ function forexSpec(pair) {
 }
 
 function commoditySpec(spec) {
+  const sessionProfile = commoditySessionProfile(spec.symbol);
   return baseSpec({
     symbol: spec.symbol,
     displaySymbol: spec.providerSymbol.includes('/') ? spec.providerSymbol : spec.symbol,
@@ -528,7 +530,9 @@ function commoditySpec(spec) {
     pipSize: spec.pipSize, contractSize: spec.contractSize,
     commissionPerLotPerSide: spec.assetClass === 'METAL' ? '2.5' : '0',
     spreadProfile: commoditySpreadProfile(spec),
-    providerSymbol: spec.providerSymbol, tradingSessions: FX_WEEK,
+    providerSymbol: spec.providerSymbol,
+    tradingSessions: sessionProfile?.tradingSessions || FX_WEEK,
+    timezone: sessionProfile?.timezone || 'UTC',
     sessionOverrides: holidaySessionOverrides(spec.symbol),
     softQuoteAgeMs: spec.assetClass === 'OTHER' ? 15000 : 10000,
     maxQuoteAgeMs: spec.assetClass === 'OTHER' ? 60000 : 35000,
