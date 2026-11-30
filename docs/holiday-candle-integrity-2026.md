@@ -1,47 +1,55 @@
-# Holiday candle integrity — November 2026
+# Commodity candle integrity — daily closures and Thanksgiving 2026
 
-## Product-session rule and provenance
+## ACG product calendar (not Twelve Data's feed uptime)
 
-This change establishes **ACG simulated CFD chart/execution hours** for XAUUSD and XAGUSD on the US Thanksgiving holiday, rather than treating Twelve Data's composite data-feed uptime as a trading-hours guarantee.
+ACG Trader's **product-trading hours** are the authoritative chart and execution calendar. Twelve Data aggregates spot and commodity quotes from multiple sources, which can keep publishing old or changing prices during a CFD product's scheduled closure. Do not mistake an active feed for an open executable ACG market.
 
-- Source 1: AllTick's published November 2026 XAUUSD/XAGUSD holiday cutoffs (UTC):
-  https://alltick.co/announcements/november-2026-holiday-trading-hours
-- Source 2: Tickmill's 2026 Thanksgiving XAUUSD/XAGUSD early closes (GMT+2 converted to UTC):
-  https://www.tickmill.com/news/thanksgiving-day-in-the-us-trading-schedule-2026
-- Twelve Data aggregates spot/commodity data. It does **not** publish an authoritative product-specific 2026-11-27 early-close cutoff for this ACG synthetic product. This is therefore **an ACG product calendar based on reviewed market-data and broker holiday notices**, not a claim about Twelve Data's underlying streaming hours. Do not extrapolate the cutoff to unrelated metals or energy without verification.
+- Gold, silver, platinum and palladium (XAUUSD, XAGUSD, XPTUSD, XPDUSD): 17:00–18:00 **America/New_York** daily close, reference [FOREX.com metals](https://www.forex.com/en/help-and-support/metals/) and [CME gold](https://www.cmegroup.com/markets/metals/precious/gold/specs).
+- Copper, WTI, natural gas, gasoline, heating oil (COPPER, WTIUSD, NGASUSD, GASOLINE, HEATOIL): reference NYMEX/COMEX 23-hour product sessions; see [CME energy](https://www.cmegroup.com/markets/energy/crude-oil/light-sweet-crude.html), [CME natural gas](https://www.cmegroup.com/markets/energy/natural-gas/natural-gas.html) and [COMEX copper](https://www.cmegroup.com/markets/metals/base/copper.html).
+- Sunday reopen 18:00 New York time; Friday final close 17:00 New York time. In **winter** this is Sunday 23:00 UTC, daily 22:00–23:00 UTC; in **summer** Sunday 22:00 UTC, daily 21:00–22:00 UTC. Do not use a fixed UTC trading schedule across daylight-saving changes.
+- XBRUSD (ICE/Brent), ALUMINUM, CORN, WHEAT, SOYBEAN, SUGAR, COFFEE, COCOA, COTTON, CATTLE and HOGS require different/individually validated schedules. The daily break in this patch is **not** applied to those instruments. Previously generated synthetic candles for all METAL/ENERGY/OTHER products are excluded from chart history, including those still awaiting session validation.
+- Forex, stocks, indices and crypto are unaffected.
 
-| Symbol | Date (UTC) | Allowed windows |
-|---|---|---|
-| XAUUSD, XAGUSD | 2026-11-26 | 00:00–19:30; 23:00–24:00 |
-| XAUUSD, XAGUSD | 2026-11-27 | 00:00–19:45 |
-| Both | 2026-11-28 | Closed (weekly) |
-| Both | 2026-11-29 | Open from 22:00 (weekly) |
+## Thanksgiving overrides (New York local)
 
-No future holiday is assumed; each needs its own confirmed ACG product session calendar. Exchange holidays are not an instruction to discard every flat bar: a true OHLC=constant bar **inside** a valid session is retained.
+| Symbols | Date | Trading windows (ET) | Closures (UTC in November) |
+|---|---|---|---|
+| XAUUSD, XAGUSD, XPTUSD, XPDUSD | Thu 2026-11-26 | 00:00–14:30 and 18:00–24:00 | 19:30–23:00 UTC |
+| Same four metals | Fri 2026-11-27 | 00:00–14:45 | From 19:45 UTC until Sunday reopening |
+| Same four metals | Sun 2026-11-29 | 18:00–24:00 | Sunday reopen 23:00 UTC |
 
-## Historical audit and cleanup
+Published holiday references: [AllTick 2026](https://alltick.co/announcements/november-2026-holiday-trading-hours) and [Tickmill 2026](https://www.tickmill.com/news/thanksgiving-day-in-the-us-trading-schedule-2026). These are ACG **product-calendar** decisions supported by reference brokers, not proof of Twelve Data's tick coverage.
 
-The live history path filters provider and stored rows using the instrument's calendar. The existing cleanup script is now holiday-aware. **Do not delete production rows until a read-only audit, verified current backup, exact candidate-count review, and reconciliation against source timestamps have been completed.**
+## Data handling
 
-Read-only audit using authenticated production service access:
+1. Reject all historical/provider rows entirely outside the instrument's verified session. Preserve higher timeframes that overlap any trading minutes.
+2. Remove **legacy synthetic** commodity candles from chart history across all 20 commodities. Do not remove genuine flat OHLC observations during an open session merely because open=high=low=close.
+3. Check *both* REST history and in-memory current/last-closed overlays. Refresh provider history caches when the schedule hash changes. Retain valid UTC-aligned provider candles.
+4. Do not manufacture candles during market closures. Existing fresh-quote and execution checks remain in force.
 
-    node scripts/cleanup-out-of-session-candles.js --symbols=XAUUSD,XAGUSD \
-      --from=2026-11-26T00:00:00Z --to=2026-11-30T00:00:00Z
+## Stored-record audit and deletion
 
-Inspect outOfSessionCandles, counts by symbol/timeframe/source and sample UTC timestamps. Cross-check the 2026-11-27 19:40 last open bar and Sunday 22:00 first reopened bar. An exceptionally long series of constant OHLC **inside** the permitted window needs provider-level investigation: it cannot be deleted solely for being flat.
+**No production MongoDB delete is triggered by deployment.** The operator must first audit the exact stored rows and verify a recent retrievable backup. The cleanup utility is dry-run by default and exposes out-of-session and legacy-synthetic counts separately.
 
-**Only after a durable database backup is confirmed and the exact dry-run candidate count is independently reviewed**, narrow-range cleanup supports:
+Run a read-only check in the authenticated backend environment, using 4-day UTC windows (larger ranges may be used for read-only audits):
 
-    node scripts/cleanup-out-of-session-candles.js --symbols=XAUUSD,XAGUSD \
-      --from=2026-11-26T00:00:00Z --to=2026-11-30T00:00:00Z \
-      --expected-candidates=REVIEWED_COUNT --apply
+    node scripts/cleanup-out-of-session-candles.js --symbols=XAUUSD,XAGUSD,WTIUSD \
+      --from=2026-11-27T00:00:00Z --to=2026-12-01T00:00:00Z
 
-The script checks all candidate IDs and the exact expected count *before* writing and refuses an overbroad 4+ day or 3+ symbol destructive job.
+Review the per-symbol counts by reason/timeframe/source, and compare samples to valid session cutoffs. No blanket price-based delete is permitted.
 
-### Acceptance
-- Friday 19:40 5m candle retained; Friday 19:45+ rejected.
-- Saturday candles rejected.
-- Sunday 21:55 rejected; Sunday 22:00 reopened candle retained.
-- Legitimate constant-price candles during open sessions retained.
-- Existing runtime session checks continue to block orders in explicitly closed windows.
-- Provider history, local fallback and on-chart history all use one configured schedule.
+Only after a verified backup and exact dry-run candidate count, apply to <=3 symbols and <=4 days at a time:
+
+    node scripts/cleanup-out-of-session-candles.js --symbols=XAUUSD,XAGUSD,WTIUSD \
+      --from=2026-11-27T00:00:00Z --to=2026-12-01T00:00:00Z \
+      --expected-candidates=REVIEWED_INTEGER --apply
+
+This utility refuses a different candidate count **before issuing any delete**. Repeat narrowly for other verified symbols/date windows. Unverified contracts must not inherit gold's hours or lose legitimate quotes.
+
+## Acceptance
+
+- Historical 5m charts show no false candles from fully closed weekend, holiday or daily maintenance intervals for the verified nine symbols.
+- Exact DST checks in March and November, including 2026-11-29 Sunday 23:00 UTC gold reopening.
+- Closed daily maintenance bars filtered, valid open-session flat bars retained, old synthetic bars excluded.
+- All other commodity symbols receive an audit recommendation rather than an invented 23-hour session.
+- Execution and risk logic continue to require live quotes and the ACG product's open session.
