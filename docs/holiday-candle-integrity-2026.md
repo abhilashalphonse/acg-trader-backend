@@ -4,11 +4,11 @@
 
 This change establishes **ACG simulated CFD chart/execution hours** for XAUUSD and XAGUSD on the US Thanksgiving holiday, rather than treating Twelve Data's composite data-feed uptime as a trading-hours guarantee.
 
-- Source 1: Saxo's 2026 Thanksgiving COMEX gold/silver futures-CFD reference schedule:
-  https://www.home.saxo/rates-and-conditions/futures/-/media/c3a6fb73b59a4d399ee8b6a6a0807b5d.ashx
-- Source 2: CME Group 2026 official holiday reference:
-  https://www.cmegroup.com/trading-hours.html
-- Twelve Data aggregates spot/commodity data. It does **not** publish an authoritative product-specific 2026-11-27 early-close cutoff for this ACG synthetic product. This is therefore **an ACG product calendar based on verified COMEX references**, not a claim about Twelve Data's underlying streaming hours. Do not extrapolate the cutoff to unrelated metals or energy without verification.
+- Source 1: AllTick's published November 2026 XAUUSD/XAGUSD holiday cutoffs (UTC):
+  https://alltick.co/announcements/november-2026-holiday-trading-hours
+- Source 2: Tickmill's 2026 Thanksgiving XAUUSD/XAGUSD early closes (GMT+2 converted to UTC):
+  https://www.tickmill.com/news/thanksgiving-day-in-the-us-trading-schedule-2026
+- Twelve Data aggregates spot/commodity data. It does **not** publish an authoritative product-specific 2026-11-27 early-close cutoff for this ACG synthetic product. This is therefore **an ACG product calendar based on reviewed market-data and broker holiday notices**, not a claim about Twelve Data's underlying streaming hours. Do not extrapolate the cutoff to unrelated metals or energy without verification.
 
 | Symbol | Date (UTC) | Allowed windows |
 |---|---|---|
