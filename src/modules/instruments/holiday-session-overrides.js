@@ -8,9 +8,11 @@
 // 2026 Thanksgiving gold and silver: Nov 26 halt 14:30 ET (19:30 UTC),
 // resumed at the normal 18:00 ET (23:00 UTC) overnight session, Nov 27
 // early close 14:45 ET (19:45 UTC). Do not extrapolate to platinum/oil/stocks.
-// Reference: Saxo official 2026 Thanksgiving COMEX gold/silver notice:
-// https://www.home.saxo/rates-and-conditions/futures/-/media/c3a6fb73b59a4d399ee8b6a6a0807b5d.ashx
-// and CME 2026 holiday hours: https://www.cmegroup.com/trading-hours.html
+// Reference holiday cutoffs: AllTick 2026 instrument hours (UTC):
+// https://alltick.co/announcements/november-2026-holiday-trading-hours
+// and Tickmill 2026 Thanksgiving notice (GMT+2 -> UTC):
+// https://www.tickmill.com/news/thanksgiving-day-in-the-us-trading-schedule-2026
+// Both are external reference schedules, not authoritative Twelve Data ticks.
 //
 // These are ACG PRODUCT trading-session constraints based on COMEX references,
 // not a claim that Twelve Data's aggregate spot quotes stop at these times.
