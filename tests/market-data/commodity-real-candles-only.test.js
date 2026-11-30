@@ -40,7 +40,7 @@ function engineFor(symbol) {
   return { engine, updates, closed };
 }
 
-test('gold accepts REAL Twelve Data prices during 22:00-23:00 UTC, never fabricates flat bars through a quiet 5-minute gap', () => {
+test('gold rejects provider ticks during the daily product close and resumes without synthetic carry-forward', () => {
   const { engine, updates, closed } = engineFor('XAUUSD');
   engine.processTick(tick('XAUUSD', '2026-11-25T21:59:10Z', 4180));
   engine.flushExpired(ms('2026-11-25T22:00:01Z'));
@@ -52,9 +52,11 @@ test('gold accepts REAL Twelve Data prices during 22:00-23:00 UTC, never fabrica
   assert.equal(closed.length, closeCount, 'no synthetic closed bars');
 
   engine.processTick(tick('XAUUSD', '2026-11-25T22:05:20Z', 4182));
+  assert.equal(engine.getCurrent('XAUUSD', '1m'),null,'provider activity during product closure cannot create OHLC');
+  engine.processTick(tick('XAUUSD', '2026-11-25T23:05:20Z', 4183));
   const reopened = engine.getCurrent('XAUUSD', '1m');
-  assert.equal(reopened.openTimeMs, ms('2026-11-25T22:05:00Z'));
-  assert.equal(reopened.open, 4182);
+  assert.equal(reopened.openTimeMs, ms('2026-11-25T23:05:00Z'));
+  assert.equal(reopened.open, 4183);
   assert.equal(reopened.tickCount, 1);
   assert.equal(reopened.synthetic, false);
   assert.equal(closed.filter(bar => bar.synthetic).length, 0);
@@ -73,7 +75,7 @@ test('silver, energy and agricultural instruments never generate copied OHLC acr
   }
 });
 
-test('gold historical provider OHLC at 22:00 UTC remains authoritative and is never discarded as a futures exchange closure', async () => {
+test('gold historical candles at 22:00 UTC winter product close are excluded while genuine reopening OHLC is preserved', async () => {
   const oldFind = Candle.find;
   Candle.find = () => ({
     sort() { return this; },
@@ -85,6 +87,8 @@ test('gold historical provider OHLC at 22:00 UTC remains authoritative and is ne
     { openTimeMs: ms('2026-11-25T22:00:00Z'), open: 4191, high: 4193, low: 4190, close: 4192 },
     { openTimeMs: ms('2026-11-25T22:05:00Z'), open: 4192, high: 4194, low: 4190, close: 4193 },
     { openTimeMs: ms('2026-11-25T22:10:00Z'), open: 4193, high: 4196, low: 4191, close: 4195 },
+    { openTimeMs: ms('2026-11-25T23:00:00Z'), open: 4195, high: 4196, low: 4194, close: 4195 },
+    { openTimeMs: ms('2026-11-25T23:05:00Z'), open: 4195, high: 4199, low: 4195, close: 4198 },
   ];
   const history = new MarketHistoryService({
     adapter: { supportsHistory() { return true; }, async fetchHistorical() { return bars; } },
@@ -94,8 +98,8 @@ test('gold historical provider OHLC at 22:00 UTC remains authoritative and is ne
   });
   try {
     const actual = await history.getCandles({ symbol: 'XAUUSD', timeframe: '5m', limit: 25 });
-    assert.deepEqual(actual.map(bar => bar.openTimeMs), bars.map(bar => bar.openTimeMs));
-    assert.deepEqual(actual.map(bar => bar.close), bars.map(bar => bar.close));
+    assert.deepEqual(actual.map(bar => bar.openTimeMs),[bars[0].openTimeMs,bars[4].openTimeMs,bars[5].openTimeMs]);
+    assert.deepEqual(actual.map(bar => bar.close),[bars[0].close,bars[4].close,bars[5].close]);
     assert.equal(actual.every(bar => !bar.synthetic), true);
   } finally {
     Candle.find = oldFind;
