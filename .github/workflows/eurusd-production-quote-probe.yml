@@ -1,0 +1,63 @@
+name: Read-only EURUSD production quote probe
+on:
+  push:
+    branches:
+      - ops/eurusd-production-quote-probe-20261203
+permissions:
+  contents: read
+jobs:
+  verify-eurusd:
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    steps:
+      - name: Verify live public market status, no trading calls
+        shell: bash
+        run: |
+          node --input-type=module <<'JS'
+          const url = 'https://acg-trader-backend-production.up.railway.app/v1/market/status';
+          let last = 'not reached';
+          for (let attempt = 1; attempt <= 8; attempt++) {
+            try {
+              const res = await fetch(url, {
+                headers: { Accept: 'application/json' },
+                signal: AbortSignal.timeout(8000),
+              });
+              if (!res.ok) {
+                last = 'http_' + res.status;
+              } else {
+                const status = await res.json();
+                const eur = (status.symbols || []).find(item => item.symbol === 'EURUSD');
+                const age = Number(eur?.ageMs);
+                const maxAge = Number(eur?.maxQuoteAgeMs);
+                const quoteReady = status.enabled === true && eur?.sessionOpen === true
+                  && eur?.isStale === false && eur?.marketDataAvailable === true
+                  && ['LIVE', 'REFRESHING'].includes(eur?.state)
+                  && Number.isFinite(age) && Number.isFinite(maxAge)
+                  && maxAge > 0 && age >= 0 && age <= maxAge;
+                const observation = {
+                  attempt, http: res.status, gateway: status.state,
+                  symbol: eur?.symbol || null, state: eur?.state || null,
+                  sessionOpen: eur?.sessionOpen ?? null,
+                  isStale: eur?.isStale ?? null,
+                  quoteAgeMs: eur?.ageMs ?? null,
+                  maxQuoteAgeMs: eur?.maxQuoteAgeMs ?? null,
+                  providerEventAgeMs: eur?.providerEventAgeMs ?? null,
+                  subscriptionError: Boolean(eur?.subscriptionError),
+                  quoteReady,
+                };
+                console.log('EURUSD_PRODUCTION_OBSERVATION ' + JSON.stringify(observation));
+                last = 'not_ready';
+                if (quoteReady) {
+                  console.log('EURUSD_PRODUCTION_HEALTH: PASS');
+                  process.exit(0);
+                }
+              }
+            } catch (error) {
+              last = error?.name || 'network_error';
+              console.log('EURUSD_PRODUCTION_ATTEMPT ' + attempt + ': ' + last);
+            }
+            if (attempt < 8) await new Promise(resolve => setTimeout(resolve, 6000));
+          }
+          console.error('EURUSD_PRODUCTION_HEALTH: FAIL (' + last + ')');
+          process.exit(1);
+          JS
