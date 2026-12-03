@@ -537,3 +537,13 @@ test('gateway status exposes authoritative wall-clock session state', async () =
 
   await gateway.stop();
 });
+
+test('health snapshot has a server timestamp comparable to symbol status events', () => {
+  const { gateway } = createHarness();
+  const before = Date.now();
+  const status = gateway.status();
+  const after = Date.now();
+  assert.ok(Number.isInteger(status.timestamp));
+  assert.ok(status.timestamp >= before && status.timestamp <= after);
+  assert.equal(status.symbols[0].symbol, 'EURUSD');
+});
