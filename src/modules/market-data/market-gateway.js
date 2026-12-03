@@ -201,6 +201,10 @@ class MarketGateway {
   status() {
     const now = Date.now();
     return {
+      // Comparable with market.status event timestamps from this same server.
+      // The client uses this to prevent an older WS symbol state from masking
+      // a newer, authoritative market-status snapshot after quote recovery.
+      timestamp: now,
       provider: this.adapter.providerName || 'twelve-data',
       state: this.connectionState,
       startedAt: this.startedAtMs ? new Date(this.startedAtMs).toISOString() : null,
