@@ -46,13 +46,14 @@ function summarizeStatus(s) {
     cache: pick(s.wiredTiger?.cache, CACHE_FIELDS),
     documentMetrics: pick(s.metrics?.document, ['returned', 'inserted', 'updated', 'deleted']),
     queryExecutor: pick(s.metrics?.queryExecutor, ['scanned', 'scannedObjects']),
+    cacheActivity: pick(s.wiredTiger?.cache, CACHE_FIELDS.slice(3)),
   };
 }
 function rates(before, after, seconds) {
   const valid = before.uptimeSeconds != null && after.uptimeSeconds != null &&
     after.uptimeSeconds >= before.uptimeSeconds && seconds > 0;
   const out = {};
-  for (const section of ['operationCounters', 'network', 'documentMetrics', 'queryExecutor']) {
+  for (const section of ['operationCounters', 'network', 'documentMetrics', 'queryExecutor', 'cacheActivity']) {
     out[section] = {};
     for (const key of Object.keys(before[section])) {
       const a = before[section][key], b = after[section][key];
@@ -61,6 +62,17 @@ function rates(before, after, seconds) {
     }
   }
   return out;
+}
+function planSummary(plan) {
+  const stages = new Set(), indexes = new Set();
+  function visit(node) {
+    if (!node || typeof node !== 'object') return;
+    if (typeof node.stage === 'string') stages.add(node.stage);
+    if (typeof node.indexName === 'string') indexes.add(node.indexName);
+    for (const value of Object.values(node)) if (typeof value === 'object') visit(value);
+  }
+  visit(plan?.queryPlanner?.winningPlan);
+  return { stages: [...stages], indexes: [...indexes] };
 }
 async function snapshot(db) {
   return attempt(async () => summarizeStatus(await db.admin().command({
@@ -97,6 +109,11 @@ async function collect(db, { sampleMs = 5000, delay = sleep, clock = () => perfo
     }) : { ok: false, skipped: true };
     collections.push({ name, stats, indexes });
   }
+  const candleQueryPlan = await attempt(async () => planSummary(await db.command({
+    explain: { find: 'candles', filter: { symbol: 'EURUSD', timeframe: '1m' },
+      sort: { openTime: -1 }, limit: 160 },
+    verbosity: 'queryPlanner', maxTimeMS: LIMIT_MS,
+  })));
   const cache = second.ok ? second.data.cache : null;
   const max = cache?.['maximum bytes configured'];
   const used = cache?.['bytes currently in the cache'];
@@ -106,12 +123,12 @@ async function collect(db, { sampleMs = 5000, delay = sleep, clock = () => perfo
     status: second, initialStatusAvailable: first.ok,
     ratesPerSecond: first.ok && second.ok ? rates(first.data, second.data, seconds) : null,
     cacheUtilizationPercent: max > 0 && used != null ? Math.round(10000 * used / max) / 100 : null,
-    database, collections,
+    database, collections, candleQueryPlan,
     notes: [
       'Counters include all workloads and diagnostic commands; not per-user measurements.',
       'Index access counters reset on restart or index recreation; zero does not prove redundancy.',
       'Missing privileges or unsupported fields remain unavailable, never zero.',
-      'Collection list is deliberately bounded; no query execution or profiling changes.',
+      'Collection list is deliberately bounded; planner-only explain; no query execution or profiling changes.',
     ],
   };
 }
@@ -131,6 +148,9 @@ async function main() {
   try {
     await client.connect();
     const db = client.db();
+    if (!['acg_trader', 'acg_trader_staging'].includes(db.databaseName)) {
+      throw new Error('Unexpected database; refusing to run diagnostics');
+    }
     const report = await collect(db, { sampleMs });
     console.log(JSON.stringify(report, null, 2));
     if (!report.status.ok || !report.database.ok) process.exitCode = 2;
@@ -142,4 +162,4 @@ if (require.main === module) main().catch(error => {
   console.error(JSON.stringify({ diagnosticFailed: true, ...safeError(error) }));
   process.exitCode = 1;
 });
-module.exports = { collect, rates, summarizeStatus, COLLECTIONS };
+module.exports = { collect, rates, summarizeStatus, planSummary, COLLECTIONS };
