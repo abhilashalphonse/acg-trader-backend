@@ -1,0 +1,35 @@
+name: Phase 1A MongoDB diagnostics acceptance
+on:
+  pull_request:
+    paths:
+      - 'scripts/mongo-resource-diagnostics.js'
+      - 'test/mongo-resource-diagnostics*.test.js'
+      - '.github/workflows/phase-1a-mongo-diagnostics.yml'
+      - 'package-lock.json'
+      - 'package.json'
+permissions:
+  contents: read
+jobs:
+  diagnostic:
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+      - name: Install checked-in lock
+        run: npm ci --ignore-scripts
+      - name: Unit acceptance
+        run: node --test test/mongo-resource-diagnostics.test.js
+      - name: Start isolated MongoDB 8 replica set
+        uses: supercharge/mongodb-github-action@1.12.0
+        with:
+          mongodb-version: '8.0'
+          mongodb-replica-set: rs0
+      - name: Real MongoDB acceptance (synthetic fixture only)
+        env:
+          ACG_MONGO_DIAGNOSTIC_SMOKE: '1'
+        run: node --test test/mongo-resource-diagnostics.integration.test.js
+      - name: Enforce dependency audit
+        run: npm audit --omit=dev --audit-level=moderate
