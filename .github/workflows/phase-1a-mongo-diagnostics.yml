@@ -18,14 +18,6 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: '20'
-      - name: Generate narrowly scoped security remediation evidence if needed
-        shell: bash
-        run: |
-          if [ "$(node -p "require('./package-lock.json').packages['node_modules/mongoose'].version")" = "8.24.9" ]; then
-            npm install mongoose@8.24.10 --save-exact --package-lock-only --ignore-scripts --no-audit --no-fund
-            git diff -- package.json package-lock.json
-            git restore package.json package-lock.json
-          fi
       - name: Install checked-in lock
         run: npm ci --ignore-scripts
       - name: Unit acceptance
