@@ -183,6 +183,7 @@ jobs:
 
       - name: Exercise fresh native + federated Playwright sessions and actual provider prices
         env:
+          PR72_MARKET_PROVIDER: bybit
           CI: 'true'
           PR72_E2E_DISPOSABLE: '1'
           PR72_E2E_PRIVATE_DATA: ${{ runner.temp }}/pr72-private-fixtures.json
