@@ -1,5 +1,6 @@
 'use strict';
 
+const { resolveReferenceMapping } = require('./bybit-reference-mappings');
 const { Instrument } = require('../instruments/instrument.model');
 const { normalizeSymbol, defaultTwelveDataSymbol, decimalToNumber, mapValue } = require('./market.utils');
 
@@ -30,11 +31,12 @@ function freezeSessionOverrides(value) {
 }
 
 class InstrumentRegistry {
-  constructor({ symbols, defaultMaxQuoteAgeMs, logger, bybitEnabled = false }) {
+  constructor({ symbols, defaultMaxQuoteAgeMs, logger, bybitEnabled = false, bybitReferenceSymbols = [] }) {
     this.symbols = symbols.map(normalizeSymbol);
     this.defaultMaxQuoteAgeMs = defaultMaxQuoteAgeMs;
     this.logger = logger;
     this.bybitEnabled = bybitEnabled;
+    this.bybitReferenceSymbols = new Set(bybitReferenceSymbols);
     this.items = new Map();
   }
 
@@ -101,8 +103,9 @@ class InstrumentRegistry {
     const bybitSymbol = mapValue(doc.providerMappings, 'bybit');
     const bybitAllowed = this.bybitEnabled && doc.executionEnabled === false && doc.assetClass === 'CRYPTO'
       && doc.quoteCurrency === 'USDT' && bybitSymbol === symbol && ['BTCUSDT','ETHUSDT','SOLUSDT','XRPUSDT'].includes(symbol);
-    const provider = bybitAllowed ? 'bybit' : accelpixSymbol ? 'accelpix' : 'twelve-data';
-    const providerSymbol = (bybitAllowed ? bybitSymbol : null) || accelpixSymbol
+    const reference = this.bybitEnabled ? resolveReferenceMapping(symbol,doc.assetClass,this.bybitReferenceSymbols) : null;
+    const provider = reference ? 'bybit-' + reference.category : bybitAllowed ? 'bybit' : accelpixSymbol ? 'accelpix' : 'twelve-data';
+    const providerSymbol = reference?.providerSymbol || (bybitAllowed ? bybitSymbol : null) || accelpixSymbol
       || twelveDataSymbol
       || defaultTwelveDataSymbol(symbol);
 
