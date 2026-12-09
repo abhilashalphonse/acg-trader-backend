@@ -73,16 +73,22 @@ async function initReplicaSet() {
 }
 
 async function main() {
-  if (!nativeMt5) await initReplicaSet();
+  if (nativeMt5) {
+    // Check before Mongoose model initialization can auto-create collections.
+    const probe = new mongoose.mongo.MongoClient(process.env.MONGODB_URI);
+    try {
+      await probe.connect();
+      const db = probe.db(databaseName);
+      const hello = await db.admin().command({ hello: 1 });
+      if (hello.setName !== 'acg-mt5' || hello.isWritablePrimary !== true) throw Error('Isolated replica set unavailable');
+      if ((await db.listCollections().toArray()).length) throw Error('MT5 browser database must be fresh');
+    } finally { await probe.close(); }
+  } else {
+    await initReplicaSet();
+  }
   await mongoose.connect(process.env.MONGODB_URI);
   if (mongoose.connection.name !== databaseName) throw Error('Database isolation lost');
-  if (nativeMt5) {
-    const hello = await mongoose.connection.db.admin().command({ hello: 1 });
-    if (hello.setName !== 'acg-mt5' || hello.isWritablePrimary !== true) throw Error('Isolated replica set unavailable');
-    if ((await mongoose.connection.db.listCollections().toArray()).length) throw Error('MT5 browser database must be fresh');
-  } else {
-    await mongoose.connection.dropDatabase();
-  }
+  if (!nativeMt5) await mongoose.connection.dropDatabase();
   await ensureCriticalIndexes();
   await syncInstrumentCatalog();
   await enforceCatalogLeveragePolicy();
