@@ -41,13 +41,12 @@ const reconciliationReportSchema = new Schema({
 
 reconciliationReportSchema.index({ tenantId: 1, createdAt: -1 });
 reconciliationReportSchema.index({ scope: 1, createdAt: -1 });
-reconciliationReportSchema.pre('save', function preventMutation(next) {
-  if (!this.isNew) return next(new Error('Reconciliation reports are immutable'));
-  next();
+reconciliationReportSchema.pre('save', function preventMutation() {
+  if (!this.isNew) throw new Error('Reconciliation reports are immutable');
 });
 for (const operation of ['updateOne', 'updateMany', 'findOneAndUpdate', 'replaceOne', 'deleteOne', 'deleteMany', 'findOneAndDelete']) {
-  reconciliationReportSchema.pre(operation, function preventMutationQuery(next) {
-    next(new Error('Reconciliation reports are immutable'));
+  reconciliationReportSchema.pre(operation, function preventMutationQuery() {
+    throw new Error('Reconciliation reports are immutable');
   });
 }
 

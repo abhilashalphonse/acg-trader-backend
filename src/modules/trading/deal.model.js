@@ -42,15 +42,14 @@ applyTenantScope(dealSchema);
 dealSchema.index({ tenantId: 1, accountId: 1, executedAt: -1 });
 dealSchema.index({ tenantId: 1, accountId: 1, positionId: 1, executedAt: 1 });
 
-dealSchema.pre('validate', function validateDeal(next) {
+dealSchema.pre('validate', function validateDeal() {
   try {
     if (this.volume != null && compareDecimal(this.volume, '0') <= 0) this.invalidate('volume', 'volume must be greater than zero');
     if (this.price != null && compareDecimal(this.price, '0') <= 0) this.invalidate('price', 'price must be greater than zero');
   } catch (error) { this.invalidate('volume', error.message); }
-  next();
 });
-dealSchema.pre('save', function preventDealMutation(next) { if (!this.isNew) return next(new Error('Deal records are immutable')); next(); });
-for (const operation of ['updateOne', 'updateMany', 'findOneAndUpdate', 'replaceOne', 'deleteOne', 'deleteMany', 'findOneAndDelete']) dealSchema.pre(operation, function preventDealMutationQuery(next) { next(new Error('Deal records are immutable')); });
+dealSchema.pre('save', function preventDealMutation() { if (!this.isNew) throw new Error('Deal records are immutable'); });
+for (const operation of ['updateOne', 'updateMany', 'findOneAndUpdate', 'replaceOne', 'deleteOne', 'deleteMany', 'findOneAndDelete']) dealSchema.pre(operation, function preventDealMutationQuery() { throw new Error('Deal records are immutable'); });
 
 const Deal = mongoose.models.Deal || mongoose.model('Deal', dealSchema);
 module.exports = { Deal, dealSchema };

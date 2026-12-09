@@ -39,7 +39,7 @@ applyTenantScope(positionSchema);
 positionSchema.index({ tenantId: 1, accountId: 1, status: 1, openedAt: -1 });
 positionSchema.index({ tenantId: 1, accountId: 1, symbol: 1, status: 1 });
 
-positionSchema.pre('validate', function validatePositionState(next) {
+positionSchema.pre('validate', function validatePositionState() {
   try {
     if (this.initialVolume != null && compareDecimal(this.initialVolume, '0') <= 0) this.invalidate('initialVolume', 'initialVolume must be greater than zero');
     if (this.openVolume != null && compareDecimal(this.openVolume, '0') < 0) this.invalidate('openVolume', 'openVolume cannot be negative');
@@ -52,7 +52,6 @@ positionSchema.pre('validate', function validatePositionState(next) {
     if (this.status === 'OPEN') { if (this.closedAt) this.invalidate('closedAt', 'Open positions cannot have closedAt'); if (this.openVolume != null && compareDecimal(this.openVolume, '0') <= 0) this.invalidate('openVolume', 'Open positions require positive openVolume'); }
     if (this.trailing?.enabled && (this.trailing.distancePoints == null || compareDecimal(this.trailing.distancePoints, '0') <= 0)) this.invalidate('trailing.distancePoints', 'Enabled trailing stop requires positive distancePoints');
   } catch (error) { this.invalidate('openVolume', error.message); }
-  next();
 });
 
 const Position = mongoose.models.Position || mongoose.model('Position', positionSchema);

@@ -2,7 +2,7 @@
 
 const { Instrument } = require('./instrument.model');
 const { env } = require('../../config/env');
-const { ACG_INSTRUMENT_CATALOG, ACG_LEVERAGE_BY_ASSET_CLASS } = require('./instrument-catalog');
+const { ACG_INSTRUMENT_CATALOG, ACG_BYBIT_PILOT_CATALOG, ACG_LEVERAGE_BY_ASSET_CLASS } = require('./instrument-catalog');
 const { ACG_INDIA_PILOT_CATALOG } = require('./india-pilot-catalog');
 
 const EXECUTION_PROVISION_VERSION = 1;
@@ -132,6 +132,11 @@ async function syncInstrumentCatalog({ logger } = {}) {
   // provisioning were intentionally seeded disabled. Enable each exactly once,
   // then preserve any later operator disable/halt decision on future restarts.
   const provision = await provisionCatalogExecution({ logger });
+  if (env.market.provider === 'bybit') {
+    await Instrument.bulkWrite(ACG_BYBIT_PILOT_CATALOG.map(spec => ({updateOne: {
+      filter: {symbol:spec.symbol}, update: {$setOnInsert:spec}, upsert:true,
+    }})), {ordered:false});
+  }
 
   const summary = {
     matched: Number(result.matchedCount || 0),

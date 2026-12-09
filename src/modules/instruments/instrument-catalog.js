@@ -596,6 +596,15 @@ const ACG_INSTRUMENT_CATALOG = Object.freeze([
   ...CRYPTO_PAIRS.map(cryptoSpec),
 ]);
 
+// Separate chart-only spot instruments; never enter the existing execution catalog.
+const ACG_BYBIT_PILOT_CATALOG = Object.freeze(['BTC', 'ETH', 'SOL', 'XRP'].map(base => {
+  const spec = cryptoSpec(base + '/USDT');
+  return Object.freeze({ ...spec, name: base + ' / USDT (Bybit Spot)',
+    providerMappings: Object.freeze({ bybit: base + 'USDT' }),
+    spread: Object.freeze({ mode: 'MARKET' }),
+    executionEnabled: false, executionProvisionVersion: 1 });
+}));
+
 validateCatalog(ACG_INSTRUMENT_CATALOG);
 
 function validateCatalog(catalog) {
@@ -613,7 +622,7 @@ function validateCatalog(catalog) {
 }
 
 module.exports = {
-  ACG_INSTRUMENT_CATALOG, FX_WEEK, US_EQUITY_SESSION,
+  ACG_INSTRUMENT_CATALOG, ACG_BYBIT_PILOT_CATALOG, FX_WEEK, US_EQUITY_SESSION,
   FOREX_PAIRS, COMMODITIES, INDICES, US_EQUITIES, CRYPTO_PAIRS,
   ACG_STANDARD_LEVERAGE, ACG_LEVERAGE_BY_ASSET_CLASS, leverageForAssetClass,
 };

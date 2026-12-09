@@ -15,7 +15,7 @@ if (!['127.0.0.1', 'localhost'].includes(url.hostname)
   || url.port !== '27017' || url.pathname !== '/acg_pr72_browser_e2e') {
   throw Error('Refusing non-disposable MongoDB URI');
 }
-if (!process.env.TWELVE_DATA_API_KEY) throw Error('Provider credential not configured');
+if (process.env.MARKET_PROVIDER !== 'bybit' && !process.env.TWELVE_DATA_API_KEY) throw Error('Provider credential not configured');
 if (!process.env.PR72_E2E_PRIVATE_DATA) throw Error('Private runner data path required');
 
 const { ensureCriticalIndexes } = require('../src/config/indexes');

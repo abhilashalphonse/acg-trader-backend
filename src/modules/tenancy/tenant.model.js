@@ -18,10 +18,9 @@ const tenantSchema = new Schema({
   optimisticConcurrency: true,
 });
 
-tenantSchema.pre('validate', function normalizeTenant(next) {
+tenantSchema.pre('validate', function normalizeTenant() {
   if (this.slug) this.slug = String(this.slug).trim().toLowerCase();
   if (!Array.isArray(this.authModes) || this.authModes.length === 0) this.authModes = ['PASSWORD', 'FEDERATED'];
-  next();
 });
 
 const Tenant = mongoose.models.Tenant || mongoose.model('Tenant', tenantSchema);

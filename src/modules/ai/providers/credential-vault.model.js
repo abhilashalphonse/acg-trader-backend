@@ -27,8 +27,8 @@ const auditSchema=new Schema({
   occurredAt:{type:Date,required:true},
 },{versionKey:false,strict:'throw',autoCreate:false,autoIndex:false,writeConcern:{w:'majority'}});
 auditSchema.index({tenantId:1,actorId:1,occurredAt:-1,_id:-1});
-function immutable(next){next(Error('Credential audit events are append-only'));}
-auditSchema.pre('save',function(next){if(this.isNew)return next();immutable(next);});
+function immutable(){throw Error('Credential audit events are append-only');}
+auditSchema.pre('save',function (){if(this.isNew)return;immutable();});
 for(const op of ['updateOne','updateMany','findOneAndUpdate','replaceOne','findOneAndReplace','deleteMany','findOneAndDelete','bulkWrite'])auditSchema.pre(op,immutable);
 auditSchema.pre('deleteOne',{document:true,query:true},immutable);
 const AiProviderConnection=mongoose.models.AiProviderConnection||mongoose.model('AiProviderConnection',connectionSchema);

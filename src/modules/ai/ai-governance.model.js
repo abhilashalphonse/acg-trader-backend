@@ -22,8 +22,8 @@ const auditSchema = new Schema({
   occurredAt: { type: Date, required: true },
 }, { versionKey: false, strict: 'throw', autoIndex: false });
 auditSchema.index({ tenantId: 1, occurredAt: -1, _id: -1 });
-function immutable(next) { next(new Error('AI audit events are append-only')); }
-auditSchema.pre('save', function(next) { if (this.isNew) return next(); return immutable(next); });
+function immutable() { throw new Error('AI audit events are append-only'); }
+auditSchema.pre('save', function () { if (this.isNew) return; return immutable(); });
 for (const op of ['updateOne','updateMany','findOneAndUpdate','replaceOne','findOneAndReplace','deleteMany','findOneAndDelete']) auditSchema.pre(op, immutable);
 auditSchema.pre('deleteOne', { document: true, query: true }, immutable);
 const AiGovernanceControl = mongoose.models.AiGovernanceControl || mongoose.model('AiGovernanceControl', controlSchema);

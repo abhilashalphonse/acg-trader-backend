@@ -139,7 +139,10 @@ jobs:
           NODE_ENV: test
           LOG_LEVEL: warn
           MARKET_GATEWAY_ENABLED: 'true'
-          MARKET_PROVIDER: twelve-data
+          # Exercise the actual emergency provider in isolated CI. Never use
+          # mocked or synthetic prices to satisfy the executable quote gate.
+          MARKET_PROVIDER: bybit
+          BYBIT_REFERENCE_SYMBOLS: BTCUSD,EURUSD
           MARKET_UNIVERSE_MODE: explicit
           MARKET_SYMBOLS: BTCUSD,EURUSD
           MARKET_CLOSED_CANDLE_RECONCILIATION_ENABLED: 'false'
@@ -180,6 +183,7 @@ jobs:
 
       - name: Exercise fresh native + federated Playwright sessions and actual provider prices
         env:
+          PR72_MARKET_PROVIDER: bybit
           CI: 'true'
           PR72_E2E_DISPOSABLE: '1'
           PR72_E2E_PRIVATE_DATA: ${{ runner.temp }}/pr72-private-fixtures.json
@@ -187,6 +191,29 @@ jobs:
           PR72_BACKEND_SHA: ${{ steps.commits.outputs.backend_sha }}
           PR72_FRONTEND_SHA: ${{ steps.commits.outputs.frontend_sha }}
         run: node frontend/tests/ui/pr72-release-browser.mjs
+
+      - name: Publish sanitized Bybit failure diagnostics
+        if: failure()
+        env:
+          BACKEND_LOG: ${{ runner.temp }}/pr72-backend.log
+        run: |
+          node <<'NODE'
+          const fs = require('node:fs');
+          const file = process.env.BACKEND_LOG;
+          if (!fs.existsSync(file)) { console.log('No backend log produced'); process.exit(0); }
+          const counts = {};
+          for (const line of fs.readFileSync(file, 'utf8').split('\n')) {
+            let item;
+            try { item = JSON.parse(line); } catch { continue; }
+            const provider = item.provider;
+            if (!['bybit','bybit-linear','bybit-inverse'].includes(provider)) continue;
+            const status = Number(item.err?.statusCode);
+            const code = item.err?.code === 'BYBIT_METADATA_UNAVAILABLE' ? 'BYBIT_METADATA_UNAVAILABLE' : 'OTHER_PROVIDER_EVENT';
+            const key = provider + ':' + code + ':' + (Number.isInteger(status) && status >= 100 && status <= 599 ? status : 'no-http-status');
+            counts[key] = (counts[key] || 0) + 1;
+          }
+          console.log(JSON.stringify(counts));
+          NODE
 
       - name: Read-only financial and rollback guard on disposable database
         env:
