@@ -24,6 +24,7 @@ cleanup() {
 trap cleanup EXIT
 git -C "$ROOT/backend" diff --exit-code cf2bca5 "$B" -- src tests package.json package-lock.json scripts/mt5/acceptance.js
 git -C "$ROOT/backend" show "$B:scripts/pr72-ci-e2e-harness.js" > "$WORK/harness.js"
+git -C "$ROOT/backend" show "$B:scripts/pr72-release-readonly-inventory.js" > "$WORK/audit.js"
 git -C "$ROOT/frontend" archive "$F" | tar -xf - -C "$WORK/frontend"
 test "$(docker image inspect "$IMAGE" --format '{{index .Config.Labels "org.opencontainers.image.revision"}}')" = "cf2bca59a20457c38dee37492153d1ed4849eb1c"
 docker exec -w "/work/$(basename "$WORK")/frontend" acg-pr154-runner sh -c 'npm ci --no-audit --no-fund && npm install --no-save --no-audit --no-fund playwright@1.56.1'
@@ -55,6 +56,7 @@ PY
 docker run -d --name "$NAME" --network container:acg-mt5-pilot --user 0:0 \
  --env-file "$WORK/backend.env" --volumes-from acg-mt5-pilot-backend:ro \
  -v "$WORK/harness.js:/app/scripts/pr72-ci-e2e-harness.js:ro" \
+ -v "$WORK/audit.js:/app/scripts/pr72-release-readonly-inventory.js:ro" \
  -v "$WORK/shared:/acceptance" --entrypoint node "$IMAGE" scripts/pr72-ci-e2e-harness.js
 for i in $(seq 1 90); do
  test -s "$WORK/shared/private.json" && break
@@ -78,4 +80,8 @@ docker run --rm --network container:acg-mt5-pilot --shm-size=1g \
  for i in $(seq 1 60); do curl -fsS http://127.0.0.1:5174/ >/dev/null 2>&1 && break; sleep 1; done
  curl -fsS http://127.0.0.1:5174/ >/dev/null
  node tests/ui/pr72-release-browser.mjs'
+AUDIT_DB=$(docker exec "$NAME" node -p 'new URL(process.env.MONGODB_URI).pathname.slice(1)')
+docker exec -e PR72_READONLY_RELEASE_AUDIT=1 -e PR72_MT5_PRIVATE_ACCEPTANCE=1 \
+ -e PR72_AUDIT_DATABASE="$AUDIT_DB" "$NAME" \
+ node scripts/pr72-release-readonly-inventory.js --expect-approved
 echo "NATIVE_MT5_BROWSER_ACCEPTANCE_PASSED"

@@ -17,8 +17,15 @@ async function main() {
     && process.env.PR72_E2E_DISPOSABLE === '1'
     && /^mongodb:\/\/127\.0\.0\.1:27017\/acg_pr72_browser_e2e(?:\?|$)/.test(uri || '')
     && database === 'acg_pr72_browser_e2e';
-  if (!uri || !(['acg_trader', 'acg_trader_staging'].includes(database) || disposable)) {
-    throw new Error('Provide approved PR72_AUDIT_DATABASE or a strictly guarded disposable localhost DB');
+  const mt5Private = process.env.CI === 'true'
+    && process.env.PR72_E2E_DISPOSABLE === '1'
+    && process.env.PR72_MT5_PRIVATE_ACCEPTANCE === '1'
+    && process.env.MARKET_PROVIDER === 'mt5'
+    && process.env.PLATFORM_EVENTS_ENABLED === 'false'
+    && /^acg_mt5_acceptance_\d+$/.test(database || '')
+    && uri === `mongodb://acg-mt5-pilot-mongo:27017/${database}?replicaSet=acg-mt5`;
+  if (!uri || !(['acg_trader', 'acg_trader_staging'].includes(database) || disposable || mt5Private)) {
+    throw new Error('Provide approved PR72_AUDIT_DATABASE or a strictly guarded disposable acceptance DB');
   }
   const client = new MongoClient(uri,{serverSelectionTimeoutMS:10000,retryWrites:false});
   try {
