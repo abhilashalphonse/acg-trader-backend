@@ -6,8 +6,15 @@ const fs = require('node:fs');
 const path = require('node:path');
 const mongoose = require('mongoose');
 const uri = process.env.MONGODB_URI || '';
+const privateMt5 = process.env.PR72_MT5_PRIVATE_ACCEPTANCE === '1'
+ && process.env.MARKET_PROVIDER === 'mt5'
+ && process.env.PLATFORM_EVENTS_ENABLED === 'false'
+ && process.env.ACG_MONGO_RAILWAY_CUTOVER === 'false'
+ && process.env.RECOVERY_SHA === '30254b958b26dccbf0ce8efb0838869b21fcb3ca'
+ && /^mongodb:\/\/acg-mt5-pilot-mongo:27017\/acg_mt5_acceptance_\d+\?replicaSet=acg-mt5$/.test(uri);
+const localhost = /^mongodb:\/\/127\.0\.0\.1:27017\/acg_pr72_browser_e2e(?:\?|$)/.test(uri);
 if (process.env.CI !== 'true' || process.env.PR72_E2E_DISPOSABLE !== '1'
- || !/^mongodb:\/\/127\.0\.0\.1:27017\/acg_pr72_browser_e2e(?:\?|$)/.test(uri)) throw Error('Disposable recovery guard required');
+ || !(localhost || privateMt5)) throw Error('Disposable recovery guard required');
 const { Tenant } = require('../src/modules/tenancy/tenant.model');
 const { Position } = require('../src/modules/trading/position.model');
 const { TradingAccount } = require('../src/modules/accounts/trading-account.model');
@@ -38,7 +45,12 @@ async function boot(cwd, expected) {
  let ready=false;
  for(let i=0;i<90;i++) {
   if(child.exitCode!==null) throw Error('Recovery process exited before health check');
-  try {if((await fetch('http://127.0.0.1:4100/health/live')).ok){ready=true;break;}} catch {}
+  try {
+   if (privateMt5) {
+    const report = await (await fetch('http://127.0.0.1:4100/health/ready', {signal:AbortSignal.timeout(2000)})).json();
+    if (report.checks?.databaseConnected && report.checks?.marketOperational && report.trading?.started) {ready=true;break;}
+   } else if ((await fetch('http://127.0.0.1:4100/health/live')).ok) {ready=true;break;}
+  } catch {}
   await sleep(1000);
  }
  assert.ok(ready,'Recovery health timeout');

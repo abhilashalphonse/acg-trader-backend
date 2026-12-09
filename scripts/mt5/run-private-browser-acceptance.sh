@@ -15,7 +15,8 @@ cleanup() {
   set +e
   docker logs "$NAME" > "$RUN/backend.log" 2>&1
   if test -f "$WORK/shared/report.json"; then cp "$WORK/shared/report.json" "$RUN/report.json"; fi
-  docker rm -f "$NAME" >/dev/null 2>&1
+  if test -f "$WORK/recovery-logs/recovery-startup.log"; then cp "$WORK/recovery-logs/recovery-startup.log" "$RUN/recovery-startup.log"; fi
+  docker rm -f "$NAME" "$NAME-recovery" >/dev/null 2>&1
   rm -rf "$WORK"
   echo "Evidence: $RUN"
   if test -s "$RUN/report.json"; then python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); print(json.dumps({k:d.get(k) for k in ("outcome","checks","blockedReason")},indent=2))' "$RUN/report.json"; fi
@@ -84,4 +85,18 @@ AUDIT_DB=$(docker exec "$NAME" node -p 'new URL(process.env.MONGODB_URI).pathnam
 docker exec -e PR72_READONLY_RELEASE_AUDIT=1 -e PR72_MT5_PRIVATE_ACCEPTANCE=1 \
  -e PR72_AUDIT_DATABASE="$AUDIT_DB" "$NAME" \
  node scripts/pr72-release-readonly-inventory.js --expect-approved
+# Rehearse actual candidate and current MT5 production baseline on the same disposable database.
+BASE=30254b958b26dccbf0ce8efb0838869b21fcb3ca
+git -C "$ROOT/backend" diff --exit-code "$BASE" cf2bca5 -- package.json package-lock.json
+mkdir -p "$WORK/recovery" "$WORK/recovery-logs"
+git -C "$ROOT/backend" archive "$BASE" | tar -xf - -C "$WORK/recovery"
+git -C "$ROOT/backend" show "$B:scripts/policy-recovery-rehearsal.js" > "$WORK/rehearsal.js"
+docker stop --time 30 "$NAME" >/dev/null
+docker run --rm --name "$NAME-recovery" --network container:acg-mt5-pilot --user 0:0 \
+ --env-file "$WORK/backend.env" --volumes-from acg-mt5-pilot-backend:ro \
+ -e PR72_MT5_PRIVATE_ACCEPTANCE=1 -e RECOVERY_SHA="$BASE" \
+ -e RECOVERY_CHECKOUT=/recovery -e RUNNER_TEMP=/recovery-logs \
+ -v "$WORK/recovery:/recovery" -v "$WORK/recovery-logs:/recovery-logs" \
+ -v "$WORK/rehearsal.js:/app/scripts/policy-recovery-rehearsal.js:ro" \
+ --entrypoint sh "$IMAGE" -ec 'ln -s /app/node_modules /recovery/node_modules; node scripts/policy-recovery-rehearsal.js'
 echo "NATIVE_MT5_BROWSER_ACCEPTANCE_PASSED"
