@@ -11,11 +11,27 @@ if (process.env.CI !== 'true' || process.env.PR72_E2E_DISPOSABLE !== '1') {
   throw Error('Disposable CI guard required');
 }
 const url = new URL(process.env.MONGODB_URI || '');
-if (!['127.0.0.1', 'localhost'].includes(url.hostname)
-  || url.port !== '27017' || url.pathname !== '/acg_pr72_browser_e2e') {
-  throw Error('Refusing non-disposable MongoDB URI');
+const nativeMt5 = process.env.MARKET_PROVIDER === 'mt5';
+const databaseName = url.pathname.slice(1);
+if (nativeMt5) {
+  // Private OVH pilot only. Never initialize or drop the pilot replica set or
+  // connect to the production database. Require a fresh per-run namespace.
+  if (!/^mongodb:\/\/acg-mt5-pilot-mongo:27017\/acg_mt5_acceptance_\d+\?replicaSet=acg-mt5$/.test(process.env.MONGODB_URI || '')
+      || process.env.PLATFORM_EVENTS_ENABLED !== 'false'
+      || process.env.ACG_MONGO_RAILWAY_CUTOVER !== 'false'
+      || process.env.TRADING_API_ENABLED !== 'true'
+      || process.env.TWELVE_DATA_API_KEY !== undefined) {
+    throw Error('Refusing non-isolated MT5 browser acceptance');
+  }
+  if (!process.env.MARKET_MT5_BRIDGE_URL || !process.env.MARKET_MT5_HISTORY_URL || !process.env.MARKET_MT5_BRIDGE_TOKEN)
+    throw Error('Private MT5 bridge configuration required');
+} else {
+  if (!['127.0.0.1', 'localhost'].includes(url.hostname)
+    || url.port !== '27017' || url.pathname !== '/acg_pr72_browser_e2e') {
+    throw Error('Refusing non-disposable MongoDB URI');
+  }
+  if (!process.env.TWELVE_DATA_API_KEY) throw Error('Provider credential not configured');
 }
-if (!process.env.TWELVE_DATA_API_KEY) throw Error('Provider credential not configured');
 if (!process.env.PR72_E2E_PRIVATE_DATA) throw Error('Private runner data path required');
 
 const { ensureCriticalIndexes } = require('../src/config/indexes');
@@ -57,10 +73,16 @@ async function initReplicaSet() {
 }
 
 async function main() {
-  await initReplicaSet();
+  if (!nativeMt5) await initReplicaSet();
   await mongoose.connect(process.env.MONGODB_URI);
-  if (mongoose.connection.name !== 'acg_pr72_browser_e2e') throw Error('Database isolation lost');
-  await mongoose.connection.dropDatabase();
+  if (mongoose.connection.name !== databaseName) throw Error('Database isolation lost');
+  if (nativeMt5) {
+    const hello = await mongoose.connection.db.admin().command({ hello: 1 });
+    if (hello.setName !== 'acg-mt5' || hello.isWritablePrimary !== true) throw Error('Isolated replica set unavailable');
+    if ((await mongoose.connection.db.listCollections().toArray()).length) throw Error('MT5 browser database must be fresh');
+  } else {
+    await mongoose.connection.dropDatabase();
+  }
   await ensureCriticalIndexes();
   await syncInstrumentCatalog();
   await enforceCatalogLeveragePolicy();
