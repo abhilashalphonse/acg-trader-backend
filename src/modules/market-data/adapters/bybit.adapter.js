@@ -89,10 +89,11 @@ class BybitAdapter extends EventEmitter {
     let lastMessage = Date.now();
     const snapshots = new Map();
     const sequences = new Map();
+    const bookTimes = new Map();
     socket.on('open', () => {
       if (this.stopping || this.socket !== socket) return;
       lastMessage = Date.now();
-      socket.send(JSON.stringify({op:'subscribe', args:[...this.subscriptions].map(s => 'tickers.' + s)}));
+      socket.send(JSON.stringify({op:'subscribe', args:[...this.subscriptions].flatMap(s => this.category === 'spot' ? ['tickers.' + s] : ['tickers.' + s, 'orderbook.1.' + s])}));
       this.heartbeatTimer = setInterval(() => {
         if (this.socket !== socket || this.stopping) return;
         if (Date.now() - lastMessage > 45000) return socket.terminate();
@@ -117,6 +118,24 @@ class BybitAdapter extends EventEmitter {
         this.emit('subscription-status', {provider:this.providerName,status:'ok',success:[...this.subscriptions]});
         return;
       }
+      // Level-one snapshots reconfirm the complete BBO even when unchanged.
+      // Only a new, fresh book snapshot may refresh a derivative execution quote.
+      if (this.category !== 'spot' && typeof packet.topic === 'string' && packet.topic.startsWith('orderbook.1.')) {
+        const symbol = packet.topic.slice('orderbook.1.'.length);
+        if (!this.subscriptions.has(symbol) || packet.type !== 'snapshot' || packet.data?.s !== symbol) return;
+        const ts = positive(packet.ts);
+        const age = Date.now() - ts;
+        if (ts == null || age < -1000 || age > 5000 || ts <= (bookTimes.get(symbol) ?? -Infinity)) return;
+        bookTimes.set(symbol, ts);
+        const bid = positive(packet.data.b?.[0]?.[0]), ask = positive(packet.data.a?.[0]?.[0]);
+        const bidSize = positive(packet.data.b?.[0]?.[1]), askSize = positive(packet.data.a?.[0]?.[1]);
+        if (bid == null || ask == null || bidSize == null || askSize == null || bid > ask) return;
+        // ACG's simulated reference is the live BBO midpoint, not a possibly old last trade.
+        const price = bid + (ask - bid) / 2;
+        this.emit('price', {providerSymbol:symbol, symbol:this.canonicalSymbols.get(symbol),
+          price, bid, ask, providerTimestampMs:ts, dayVolume:volume(snapshots.get(symbol)?.volume24h), source:this.providerName});
+        return;
+      }
       if (!['snapshot','delta'].includes(packet.type) || typeof packet.topic !== 'string' || !packet.topic.startsWith('tickers.')) return;
       const symbol = packet.topic.slice(8);
       if (!this.subscriptions.has(symbol)) return;
@@ -125,13 +144,14 @@ class BybitAdapter extends EventEmitter {
       const previous = snapshots.get(symbol);
       if (packet.type === 'delta' && !previous) return;
       const seq = Number(packet.cs);
-      if (packet.type === 'delta' && Number.isFinite(seq) && seq <= (sequences.get(symbol) ?? -Infinity)) return;
+      if (packet.type === 'delta' && Number.isFinite(seq) && seq < (sequences.get(symbol) ?? -Infinity)) return;
       const row = packet.type === 'snapshot' ? packet.data : {...previous,...packet.data};
       snapshots.set(symbol,row);
       if (Number.isFinite(seq)) sequences.set(symbol,seq);
-      if (this.category !== 'spot' && packet.type === 'delta' && !['lastPrice','bid1Price','ask1Price'].some(k=>Object.hasOwn(packet.data,k))) return;
+      // Tickers supply derivative statistics only; their timestamps cannot refresh BBO.
+      if (this.category !== 'spot') return;
       const quote = normalizeTicker(row, packet.ts, symbol, this.category);
-      if (!quote || (this.category !== 'spot' && (quote.bid == null || quote.ask == null || Date.now()-quote.providerTimestampMs > 5000))) return;
+      if (!quote) return;
       this.emit('price', {...quote, symbol:this.canonicalSymbols.get(symbol), source:this.providerName});
     });
     socket.on('error', error => {
