@@ -32,7 +32,7 @@ function createMarketRuntime() {
   const symbols = (env.market.useCatalogUniverse
     ? catalogUniverse.filter(item => item.chartEnabled && item.status === 'ACTIVE').map(item => item.symbol)
     : env.market.symbols).filter(symbol => env.market.indiaEnabled || !pausedIndiaSymbols.has(symbol));
-  const instrumentRegistry = new InstrumentRegistry({ symbols: symbols, defaultMaxQuoteAgeMs: env.market.defaultMaxQuoteAgeMs, logger, bybitEnabled });
+  const instrumentRegistry = new InstrumentRegistry({ symbols: symbols, defaultMaxQuoteAgeMs: env.market.defaultMaxQuoteAgeMs, logger, bybitEnabled, bybitReferenceSymbols: env.market.bybitReferenceSymbols });
   const quoteStore = new QuoteStore();
   const twelveDataAdapter = new TwelveDataAdapter({ apiKey: env.twelveData.apiKey, wsUrl: env.twelveData.wsUrl, apiBase: env.twelveData.apiBase, heartbeatMs: env.twelveData.heartbeatMs, reconnectMinMs: env.twelveData.reconnectMinMs, reconnectMaxMs: env.twelveData.reconnectMaxMs, httpTimeoutMs: env.twelveData.httpTimeoutMs, subscribeBatchSize: env.twelveData.subscribeBatchSize, logger });
   twelveDataAdapter.providerName = 'twelve-data';
@@ -42,7 +42,7 @@ function createMarketRuntime() {
 
   // Never open the Accelpix transport while the unlicensed India market is paused.
   const adapter = bybitEnabled
-    ? new MultiProviderAdapter({adapters: {bybit: new BybitAdapter()}, logger})
+    ? new MultiProviderAdapter({adapters: {bybit: new BybitAdapter(), 'bybit-linear': new BybitAdapter({category:'linear'}), 'bybit-inverse': new BybitAdapter({category:'inverse'})}, logger})
     : env.market.provider === 'multi' && env.market.indiaEnabled
     ? new MultiProviderAdapter({ adapters: { 'twelve-data': twelveDataAdapter, accelpix: accelpixAdapter }, logger })
     : twelveDataAdapter;
