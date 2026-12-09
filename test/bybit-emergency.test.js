@@ -104,3 +104,17 @@ test('linear reference verifies active contract, routes snapshot and delta, reje
   await assert.rejects(adapter.fetchLatestPrice({providerSymbol:'EURUSDUSDT'}),/live WebSocket/);
   await adapter.stop();
 });
+
+test('HTTP 403 on reference metadata fails closed with explicit diagnostics', async () => {
+  const adapter = new BybitAdapter({category:'inverse',fetchImpl:async()=>({ok:false,status:403,json:async()=>{throw Error('must not parse denied body');}})});
+  const errors=[],states=[],subscriptions=[];
+  adapter.on('adapter-error',e=>errors.push(e));
+  adapter.on('connection',e=>states.push(e.state));
+  adapter.on('subscription-status',e=>subscriptions.push(e));
+  await adapter.start([{symbol:'BTCUSD',providerSymbol:'BTCUSD'}]);
+  assert.equal(adapter.socket,null);
+  assert.equal(errors[0].statusCode,403);
+  assert.match(subscriptions[0].fails[0].message,/HTTP 403/);
+  assert.equal(states.at(-1),'ERROR');
+  await adapter.stop();
+});
