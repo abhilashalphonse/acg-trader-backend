@@ -47,7 +47,7 @@ orderSchema.index({ tenantId: 1, accountId: 1, status: 1, createdAt: -1 });
 orderSchema.index({ tenantId: 1, accountId: 1, symbol: 1, status: 1 });
 orderSchema.index({ status: 1, expiresAt: 1 });
 
-orderSchema.pre('validate', function validateOrderShape(next) {
+orderSchema.pre('validate', function validateOrderShape() {
   try {
     if (!this.isNew && this.status !== 'PENDING') {
       for (const field of ['requestedVolume', 'limitPrice', 'stopPrice', 'timeInForce', 'expiresAt']) {
@@ -71,7 +71,6 @@ orderSchema.pre('validate', function validateOrderShape(next) {
     if (this.status === 'EXPIRED' && !this.expiredAt) this.invalidate('expiredAt', 'EXPIRED orders require expiredAt');
     if (this.status === 'REJECTED') { if (!this.rejectedAt) this.invalidate('rejectedAt', 'REJECTED orders require rejectedAt'); if (!this.rejectCode) this.invalidate('rejectCode', 'REJECTED orders require rejectCode'); }
   } catch (error) { this.invalidate('requestedVolume', error.message); }
-  next();
 });
 
 const Order = mongoose.models.Order || mongoose.model('Order', orderSchema);
