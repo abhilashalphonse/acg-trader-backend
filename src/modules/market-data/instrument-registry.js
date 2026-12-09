@@ -1,6 +1,7 @@
 'use strict';
 
 const { Instrument } = require('../instruments/instrument.model');
+const { puPrimeSessionProfile } = require('../instruments/mt5-session-profiles');
 const { normalizeSymbol, defaultTwelveDataSymbol, decimalToNumber, mapValue } = require('./market.utils');
 
 function freezeSessions(value) {
@@ -30,10 +31,11 @@ function freezeSessionOverrides(value) {
 }
 
 class InstrumentRegistry {
-  constructor({ symbols, defaultMaxQuoteAgeMs, logger }) {
+  constructor({ symbols, defaultMaxQuoteAgeMs, logger, mt5SymbolMap = new Map() }) {
     this.symbols = symbols.map(normalizeSymbol);
     this.defaultMaxQuoteAgeMs = defaultMaxQuoteAgeMs;
     this.logger = logger;
+    this.mt5SymbolMap = mt5SymbolMap;
     this.items = new Map();
   }
 
@@ -59,12 +61,13 @@ class InstrumentRegistry {
   }
 
   #normalize(doc, symbol) {
+    const mt5Symbol = this.mt5SymbolMap.get(symbol);
     if (!doc) {
       return Object.freeze({
         symbol,
         configured: false,
-        provider: 'twelve-data',
-        providerSymbol: defaultTwelveDataSymbol(symbol),
+        provider: mt5Symbol ? 'mt5' : 'twelve-data',
+        providerSymbol: mt5Symbol || defaultTwelveDataSymbol(symbol),
         tickSize: null,
         assetClass: null,
         name: symbol,
@@ -97,10 +100,11 @@ class InstrumentRegistry {
     const accelpixSymbol = mapValue(doc.providerMappings, 'accelpix');
     const twelveDataSymbol = mapValue(doc.providerMappings, 'twelveData')
       || mapValue(doc.providerMappings, 'twelve-data');
-    const provider = accelpixSymbol ? 'accelpix' : 'twelve-data';
-    const providerSymbol = accelpixSymbol
+    const provider = mt5Symbol ? 'mt5' : accelpixSymbol ? 'accelpix' : 'twelve-data';
+    const providerSymbol = mt5Symbol || accelpixSymbol
       || twelveDataSymbol
       || defaultTwelveDataSymbol(symbol);
+    const brokerProfile = puPrimeSessionProfile(symbol, mt5Symbol);
 
     return Object.freeze({
       symbol,
@@ -111,11 +115,11 @@ class InstrumentRegistry {
       assetClass: doc.assetClass || null,
       name: doc.name || symbol,
       quoteCurrency: doc.quoteCurrency || null,
-      tradingSessions: freezeSessions(doc.tradingSessions),
+      tradingSessions: freezeSessions(brokerProfile?.tradingSessions || doc.tradingSessions),
       tradingHolidays: freezeHolidays(doc.tradingHolidays),
       sessionOverrides: freezeSessionOverrides(doc.sessionOverrides),
       scheduleVersion: Number.isInteger(Number(doc.scheduleVersion)) ? Number(doc.scheduleVersion) : 1,
-      timezone: String(doc.timezone || 'UTC'),
+      timezone: String(brokerProfile?.timezone || doc.timezone || 'UTC'),
       softQuoteAgeMs: Math.min(
         Number(doc.maxQuoteAgeMs) || this.defaultMaxQuoteAgeMs,
         Number(doc.softQuoteAgeMs) || Math.max(1000, Math.round((Number(doc.maxQuoteAgeMs) || this.defaultMaxQuoteAgeMs) * 0.4)),

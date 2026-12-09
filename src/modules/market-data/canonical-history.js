@@ -15,7 +15,6 @@ function canonicalSourceBarsPerTarget(timeframe) {
 }
 
 function aggregateCanonicalUtcBars(sourceBars, timeframe) {
-  if (!CANONICAL_UTC_HISTORY_SOURCE[timeframe]) return [];
   const stepMs = TIMEFRAME_MS[timeframe];
   if (!stepMs) return [];
 

@@ -4,6 +4,7 @@ const { Instrument } = require('./instrument.model');
 const { env } = require('../../config/env');
 const { ACG_INSTRUMENT_CATALOG, ACG_LEVERAGE_BY_ASSET_CLASS } = require('./instrument-catalog');
 const { ACG_INDIA_PILOT_CATALOG } = require('./india-pilot-catalog');
+const { puPrimeSessionProfile } = require('./mt5-session-profiles');
 
 const EXECUTION_PROVISION_VERSION = 1;
 
@@ -113,11 +114,12 @@ async function provisionCatalogExecution({ logger } = {}) {
 async function syncInstrumentCatalog({ logger } = {}) {
   const operations = ACG_INSTRUMENT_CATALOG.map(spec => {
     const { executionEnabled: _catalogExecutionDefault, status, ...managedSpec } = spec;
+    const brokerProfile = puPrimeSessionProfile(spec.symbol, env.mt5.symbolMap.get(spec.symbol));
     return {
       updateOne: {
         filter: { symbol: spec.symbol },
         update: {
-          $set: managedSpec,
+          $set: { ...managedSpec, ...brokerProfile },
           $setOnInsert: { executionEnabled: true, status, executionProvisionVersion: EXECUTION_PROVISION_VERSION },
         },
         upsert: true,

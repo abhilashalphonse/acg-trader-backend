@@ -45,6 +45,9 @@ jobs:
       - name: Run unit test suite
         run: npm test
 
+      - name: Verify the MT5 clock and incremental cursor
+        run: PYTHONDONTWRITEBYTECODE=1 python3 scripts/mt5/test_bridge.py
+
       - name: Run MongoDB runtime smoke
         run: npm run test:runtime
 

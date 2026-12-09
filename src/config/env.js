@@ -74,9 +74,15 @@ const schema = z.object({
   PLATFORM_SNAPSHOT_COALESCE_MS: positiveInt(5000),
   MARKET_GATEWAY_ENABLED: booleanFromEnv.default(true),
   INDIA_MARKET_ENABLED: booleanFromEnv.default(false),
-  MARKET_PROVIDER: z.enum(['twelve-data', 'multi']).default('twelve-data'),
+  MARKET_PROVIDER: z.enum(['twelve-data', 'multi', 'mt5']).default('twelve-data'),
   MARKET_UNIVERSE_MODE: z.enum(['catalog', 'explicit']).default('catalog'),
   MARKET_SYMBOLS: z.string().default('EURUSD,XAUUSD'),
+  MARKET_MT5_SYMBOL_MAP: z.string().default(''),
+  MARKET_MT5_BRIDGE_URL: z.string().url().optional(),
+  MARKET_MT5_HISTORY_URL: z.string().url().optional(),
+  MARKET_MT5_BRIDGE_TOKEN: z.string().regex(/^[!-~]{32,}$/).optional(),
+  MARKET_MT5_POLL_MS: z.coerce.number().int().min(50).max(5000).default(100),
+  MARKET_MT5_CURSOR_FILE: z.string().min(1).optional(),
   MARKET_CANDLE_TIMEFRAMES: z.string().default('1m,5m,15m,30m,1h,4h,1d,1w'),
   MARKET_PERSIST_TIMEFRAMES: z.string().default('1m,5m,15m,30m,1h,4h,1d,1w'),
   MARKET_DEFAULT_MAX_QUOTE_AGE_MS: positiveInt(5000),
@@ -132,6 +138,33 @@ if (raw.ACG_PERSONAL_DEMO_ENABLED && (!raw.SUPABASE_TRADING_SESSIONS_ENABLED ||
 }
 const symbols = [...new Set(csv(raw.MARKET_SYMBOLS).map(value => value.replace('/', '').toUpperCase()))];
 const useCatalogUniverse = raw.MARKET_UNIVERSE_MODE === 'catalog';
+const mt5Symbols = new Map();
+const mt5ProviderSymbols = new Set();
+for (const mapping of csv(raw.MARKET_MT5_SYMBOL_MAP)) {
+  const match = /^([A-Z0-9._-]+)=([A-Za-z0-9._#+-]{1,64})$/.exec(mapping);
+  if (!match || mt5Symbols.has(match[1]) || mt5ProviderSymbols.has(match[2])) {
+    throw new Error('MARKET_MT5_SYMBOL_MAP requires unique CANONICAL=brokerSymbol pairs');
+  }
+  mt5Symbols.set(match[1], match[2]);
+  mt5ProviderSymbols.add(match[2]);
+}
+function safeMt5Url(value) {
+  if (!value) return null;
+  const url = new URL(value);
+  const loopback = ['127.0.0.1', 'localhost', '[::1]'].includes(url.hostname);
+  if (url.username || url.password || url.search || url.hash) return null;
+  return url.protocol === 'https:' || (url.protocol === 'http:' && loopback) ? url.href : null;
+}
+const mt5LiveUrl = safeMt5Url(raw.MARKET_MT5_BRIDGE_URL);
+const mt5HistoryUrl = safeMt5Url(raw.MARKET_MT5_HISTORY_URL);
+if (mt5Symbols.size > 512) throw new Error('MARKET_MT5_SYMBOL_MAP supports up to 512 symbols');
+if (mt5Symbols.size && (!mt5LiveUrl || !mt5HistoryUrl || mt5LiveUrl === mt5HistoryUrl || !raw.MARKET_MT5_BRIDGE_TOKEN)) {
+  throw new Error('MT5 requires separate live and history bridge URLs and a bridge token');
+}
+if (raw.MARKET_GATEWAY_ENABLED && raw.MARKET_PROVIDER === 'mt5' &&
+    (!mt5Symbols.size || (!useCatalogUniverse && symbols.some(symbol => !mt5Symbols.has(symbol))))) {
+  throw new Error('MT5-only mode requires all explicitly selected market symbols to be mapped');
+}
 const configuredCandleTimeframes = [...new Set(csv(raw.MARKET_CANDLE_TIMEFRAMES).map(value => value.toLowerCase()))]
   .filter(timeframe => !LEGACY_SUBMINUTE_TIMEFRAMES.has(timeframe));
 const configuredPersistTimeframes = [...new Set(csv(raw.MARKET_PERSIST_TIMEFRAMES).map(value => value.toLowerCase()))]
@@ -152,7 +185,8 @@ const persistTimeframes = [...new Set([
 if (raw.MARKET_GATEWAY_ENABLED && !useCatalogUniverse && !symbols.length) throw new Error('MARKET_SYMBOLS must include at least one symbol when MARKET_UNIVERSE_MODE=explicit');
 if (
   raw.MARKET_GATEWAY_ENABLED
-  && ['twelve-data', 'multi'].includes(raw.MARKET_PROVIDER)
+  && raw.MARKET_PROVIDER !== 'mt5'
+  && (useCatalogUniverse || symbols.some(symbol => !mt5Symbols.has(symbol)))
   && (!raw.TWELVE_DATA_API_KEY || /^(your_|<)/i.test(raw.TWELVE_DATA_API_KEY))
 ) throw new Error('TWELVE_DATA_API_KEY is required when MARKET_GATEWAY_ENABLED=true');
 if (
@@ -282,6 +316,14 @@ const env = Object.freeze({
     reconnectMaxMs: raw.TWELVE_DATA_RECONNECT_MAX_MS,
     httpTimeoutMs: raw.TWELVE_DATA_HTTP_TIMEOUT_MS,
     subscribeBatchSize: raw.TWELVE_DATA_SUBSCRIBE_BATCH_SIZE,
+  }),
+  mt5: Object.freeze({
+    symbolMap: mt5Symbols,
+    url: mt5LiveUrl,
+    historyUrl: mt5HistoryUrl,
+    token: raw.MARKET_MT5_BRIDGE_TOKEN || null,
+    pollMs: raw.MARKET_MT5_POLL_MS,
+    cursorFile: raw.MARKET_MT5_CURSOR_FILE || null,
   }),
   accelpix: Object.freeze({
     apiKey: raw.ACCELPIX_API_KEY || null,
