@@ -34,8 +34,8 @@ const paymentEventSchema=new Schema({_id:hash,eventId:uuid,purchaseId:uuid,tenan
   receivedAtMs:time},options);
 paymentEventSchema.index({provider:1,eventId:1},{unique:true});
 paymentEventSchema.index({purchaseId:1,receivedAtMs:1});
-function immutable(next){next(Error('Payment events are append-only'));}
-paymentEventSchema.pre('save',function(next){if(this.isNew)return next();immutable(next);});
+function immutable(){throw Error('Payment events are append-only');}
+paymentEventSchema.pre('save',function (){if(this.isNew)return;immutable();});
 for(const op of ['updateOne','updateMany','findOneAndUpdate','replaceOne','findOneAndReplace','deleteMany','findOneAndDelete','bulkWrite'])paymentEventSchema.pre(op,immutable);
 paymentEventSchema.pre('deleteOne',{document:true,query:true},immutable);
 const AiCreditPurchase=mongoose.models.AiCreditPurchase||mongoose.model('AiCreditPurchase',purchaseSchema);

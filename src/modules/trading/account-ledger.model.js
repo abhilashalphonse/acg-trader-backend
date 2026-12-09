@@ -27,17 +27,16 @@ applyTenantScope(accountLedgerSchema);
 accountLedgerSchema.index({ tenantId: 1, accountId: 1, createdAt: 1, _id: 1 });
 accountLedgerSchema.index({ tenantId: 1, accountId: 1, idempotencyKey: 1 }, { unique: true, partialFilterExpression: { idempotencyKey: { $type: 'string' } } });
 
-accountLedgerSchema.pre('validate', function validateLedgerMath(next) {
+accountLedgerSchema.pre('validate', function validateLedgerMath() {
   try {
     if (this.amount != null && this.balanceBefore != null && this.balanceAfter != null) {
       const expected = addDecimal(this.balanceBefore, this.amount);
       if (compareDecimal(expected, this.balanceAfter) !== 0) this.invalidate('balanceAfter', 'balanceAfter must equal balanceBefore + amount');
     }
   } catch (error) { this.invalidate('amount', error.message); }
-  next();
 });
-accountLedgerSchema.pre('save', function preventLedgerMutation(next) { if (!this.isNew) return next(new Error('Account ledger records are immutable')); next(); });
-for (const operation of ['updateOne', 'updateMany', 'findOneAndUpdate', 'replaceOne', 'deleteOne', 'deleteMany', 'findOneAndDelete']) accountLedgerSchema.pre(operation, function preventLedgerMutationQuery(next) { next(new Error('Account ledger records are immutable')); });
+accountLedgerSchema.pre('save', function preventLedgerMutation() { if (!this.isNew) throw new Error('Account ledger records are immutable'); });
+for (const operation of ['updateOne', 'updateMany', 'findOneAndUpdate', 'replaceOne', 'deleteOne', 'deleteMany', 'findOneAndDelete']) accountLedgerSchema.pre(operation, function preventLedgerMutationQuery() { throw new Error('Account ledger records are immutable'); });
 
 const AccountLedger = mongoose.models.AccountLedger || mongoose.model('AccountLedger', accountLedgerSchema);
 module.exports = { AccountLedger, accountLedgerSchema };

@@ -31,14 +31,13 @@ const accountLifecycleEventSchema = new Schema({
 
 accountLifecycleEventSchema.index({ tenantId: 1, accountId: 1, createdAt: 1, _id: 1 });
 
-accountLifecycleEventSchema.pre('save', function preventMutation(next) {
-  if (!this.isNew) return next(new Error('Account lifecycle events are immutable'));
-  next();
+accountLifecycleEventSchema.pre('save', function preventMutation() {
+  if (!this.isNew) throw new Error('Account lifecycle events are immutable');
 });
 
 for (const operation of ['updateOne', 'updateMany', 'findOneAndUpdate', 'replaceOne', 'deleteOne', 'deleteMany', 'findOneAndDelete']) {
-  accountLifecycleEventSchema.pre(operation, function preventMutationQuery(next) {
-    next(new Error('Account lifecycle events are immutable'));
+  accountLifecycleEventSchema.pre(operation, function preventMutationQuery() {
+    throw new Error('Account lifecycle events are immutable');
   });
 }
 
