@@ -77,7 +77,7 @@ test('reference cutover requires explicit canonical symbol approval and asset cl
   assert.deepEqual(resolveReferenceMapping('EURUSD','FOREX',new Set(['EURUSD'])),{category:'linear',providerSymbol:'EURUSDUSDT',assetClass:'FOREX'});
   assert.equal(resolveReferenceMapping('USDCHF','FOREX',new Set(['USDCHF'])),null);
 });
-test('linear reference verifies active contract, routes snapshot and delta, rejects REST as execution freshness', async () => {
+test('linear reference requires fresh complete BBO snapshots and accepts unchanged update IDs', async () => {
   const adapter=new BybitAdapter({category:'linear',WebSocketImpl:FakeSocket,fetchImpl:async url=>{
     assert.equal(url.pathname,'/v5/market/instruments-info');
     assert.equal(url.searchParams.get('category'),'linear');
@@ -88,19 +88,30 @@ test('linear reference verifies active contract, routes snapshot and delta, reje
   await adapter.start([{symbol:'EURUSD',providerSymbol:'EURUSDUSDT'}]);
   const socket=FakeSocket.last;
   socket.emit('open');
-  assert.deepEqual(socket.sent[0],{op:'subscribe',args:['tickers.EURUSDUSDT']});
+  assert.deepEqual(socket.sent[0],{op:'subscribe',args:['tickers.EURUSDUSDT','orderbook.1.EURUSDUSDT']});
   const now=Date.now();
-  const packet=(type,data,cs)=>socket.emit('message',JSON.stringify({topic:'tickers.EURUSDUSDT',type,ts:now,cs,data}));
-  packet('delta',{lastPrice:'1.1'},1);
+  const send=p=>socket.emit('message',JSON.stringify(p));
+  const book=(ts,patch={},type='snapshot')=>send({topic:'orderbook.1.EURUSDUSDT',type,ts,data:{s:'EURUSDUSDT',b:[['1.0999','2']],a:[['1.1001','3']],u:10,...patch}});
+  send({topic:'tickers.EURUSDUSDT',type:'snapshot',ts:now,cs:10,data:{symbol:'EURUSDUSDT',lastPrice:'1.1',volume24h:'12'}});
+  send({topic:'tickers.EURUSDUSDT',type:'delta',ts:now,cs:10,data:{volume24h:'13'}});
   assert.equal(ticks.length,0);
-  packet('snapshot',{symbol:'EURUSDUSDT',lastPrice:'1.1',bid1Price:'1.0999',ask1Price:'1.1001'},2);
-  packet('delta',{lastPrice:'1.1001'},3);
-  packet('delta',{lastPrice:'1.9'},2);
-  packet('delta',{fundingRate:'0.01'},4);
+  book(now-6000);
+  book(now-1000,{s:'OTHER'});
+  book(now-900,{b:[]});
+  book(now-800,{b:[['1.2','2']]});
+  book(now-700,{a:[['1.1001','0']]});
+  book(now-600,{},'delta');
+  book(now-500);
+  book(now-400); // same update ID, fresh full snapshot
+  book(now-400); // duplicate timestamp
+  book(now-450); // out-of-order timestamp
+  book(now+6000); // future timestamp
   assert.equal(ticks.length,2);
   assert.equal(ticks[1].symbol,'EURUSD');
   assert.equal(ticks[1].source,'bybit-linear');
-  assert.equal(ticks[1].price,1.1001);
+  assert.equal(ticks[1].price,1.1);
+  assert.equal(ticks[1].dayVolume,13);
+  assert.equal(ticks[1].providerTimestampMs,now-400);
   await assert.rejects(adapter.fetchLatestPrice({providerSymbol:'EURUSDUSDT'}),/live WebSocket/);
   await adapter.stop();
 });
