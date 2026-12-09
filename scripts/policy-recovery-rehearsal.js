@@ -31,12 +31,23 @@ async function snapshot() {
  };
 }
 async function stop() {
- if(!child || child.exitCode!==null) return;
- const p=child; p.kill('SIGTERM');
- for(let i=0;i<100 && p.exitCode===null;i++) await sleep(100);
- if(p.exitCode===null) {p.kill('SIGKILL'); throw Error('Recovery shutdown timed out');}
- assert.equal(p.exitCode,0,'Graceful shutdown failed');
- child=null;
+ if (!child) return;
+ const p = child;
+ child = null;
+ const exited = () => p.exitCode !== null || p.signalCode !== null;
+ const configured = Number(process.env.SHUTDOWN_TIMEOUT_MS || 10000);
+ assert.ok(Number.isSafeInteger(configured) && configured > 0, 'Invalid server shutdown deadline');
+ if (!exited()) {
+  p.kill('SIGTERM');
+  const deadline = Date.now() + configured + 5000;
+  while (!exited() && Date.now() < deadline) await sleep(100);
+ }
+ if (!exited()) {
+  p.kill('SIGKILL');
+  throw Error('Recovery shutdown timed out after server deadline and observation allowance');
+ }
+ assert.equal(p.signalCode, null, 'Recovery terminated by signal');
+ assert.equal(p.exitCode, 0, 'Graceful shutdown failed');
 }
 async function boot(cwd, expected) {
  const log=fs.openSync(path.join(process.env.RUNNER_TEMP,'recovery-startup.log'),'a',0o600);
@@ -44,10 +55,10 @@ async function boot(cwd, expected) {
  fs.closeSync(log);
  let ready=false;
  for(let i=0;i<90;i++) {
-  if(child.exitCode!==null) throw Error('Recovery process exited before health check');
+  if(child.exitCode!==null || child.signalCode!==null) throw Error('Recovery process exited before health check');
   try {
    if (privateMt5) {
-    const report = await (await fetch('http://127.0.0.1:4100/health/ready', {signal:AbortSignal.timeout(2000)})).json();
+    const report = await (await fetch('http://127.0.0.1:4100/health/ready', {signal:AbortSignal.timeout(2000),headers:{Connection:'close'}})).json();
     if (report.checks?.databaseConnected && report.checks?.marketOperational && report.trading?.started) {ready=true;break;}
    } else if ((await fetch('http://127.0.0.1:4100/health/live')).ok) {ready=true;break;}
   } catch {}
