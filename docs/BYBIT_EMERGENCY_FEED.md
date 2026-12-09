@@ -14,3 +14,7 @@ Only after those gates pass, configure MARKET_PROVIDER=bybit and BYBIT_PUBLIC_DI
 ## Rollback
 
 Restore the prior MARKET_PROVIDER and related environment configuration; do not delete any existing positions, orders, ledger entries, or history. Pilot instrument records may remain in the database as chart-only; review their visibility after rollback. Restore the original market provider only when available and approved for use. MT5 integration should add an independent adapter with explicit instrument identity and session mappings, not rename these spot symbols.
+
+## Existing simulated instruments (reference-feed cutover)
+
+The emergency adapter now also supports explicit BTCUSD and ETHUSD inverse references and EURUSD, GBPUSD, USDJPY, XAUUSD, XAGUSD linear references. Existing ACG specifications remain authoritative; Bybit settlement, leverage and funding are not imported. The approved canonical symbols are supplied in BYBIT_REFERENCE_SYMBOLS, empty by default. Each symbol requires recorded approval after checking quote units, basis and session behavior, reviewing all open positions and pending orders, and testing risk/drawdown and candle continuity. Do not enable all seven blindly. Verify instrument metadata and trading status, live WebSocket prices, real bid/ask and timestamps. Derivative REST ticker requests are not used to refresh execution quotes. Existing unsupported symbols remain fail-closed. Commercial display authorization is still required. Railway production is the current release target. No production settings have been changed.
