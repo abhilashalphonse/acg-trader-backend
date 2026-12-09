@@ -2,6 +2,7 @@
 
 const EventEmitter = require('events');
 const WebSocket = require('ws');
+const { REFERENCE_MAPPINGS } = require('../bybit-reference-mappings');
 const { TIMEFRAME_MS, candleBucketOpenTimeMs } = require('../market.constants');
 
 const INTERVALS = Object.freeze({ '1m':'1', '5m':'5', '15m':'15', '30m':'30', '1h':'60', '4h':'240', '1d':'D', '1w':'W' });
@@ -15,11 +16,14 @@ function volume(value) {
   const n = Number(value);
   return Number.isFinite(n) && n >= 0 ? n : null;
 }
-function assertSymbol(symbol) {
-  if (!ALLOWED.has(symbol)) throw new Error('Unsupported Bybit spot instrument: ' + symbol);
+function permitted(symbol, category) {
+  return category === 'spot' ? ALLOWED.has(symbol) : Object.values(REFERENCE_MAPPINGS).some(x => x.category === category && x.providerSymbol === symbol);
 }
-function normalizeTicker(row, timestamp, symbol) {
-  if (row?.symbol !== symbol || !ALLOWED.has(symbol)) return null;
+function assertSymbol(symbol, category) {
+  if (!permitted(symbol, category)) throw new Error('Unsupported Bybit instrument: ' + symbol);
+}
+function normalizeTicker(row, timestamp, symbol, category = 'spot') {
+  if (row?.symbol !== symbol || !permitted(symbol, category)) return null;
   const price = positive(row.lastPrice), providerTimestampMs = positive(timestamp);
   if (price == null || providerTimestampMs == null || providerTimestampMs > Date.now() + 5000) return null;
   const bid = positive(row.bid1Price), ask = positive(row.ask1Price);
@@ -30,11 +34,12 @@ function normalizeTicker(row, timestamp, symbol) {
 }
 
 class BybitAdapter extends EventEmitter {
-  constructor({ wsUrl = 'wss://stream.bybit.com/v5/public/spot', apiBase = 'https://api.bybit.com',
+  constructor({ category = 'spot', wsUrl = 'wss://stream.bybit.com/v5/public/' + category, apiBase = 'https://api.bybit.com',
     fetchImpl = globalThis.fetch, WebSocketImpl = WebSocket, httpTimeoutMs = 10000 } = {}) {
     super();
-    Object.assign(this, { wsUrl, apiBase, fetchImpl, WebSocketImpl, httpTimeoutMs });
-    this.providerName = 'bybit';
+    Object.assign(this, { category, wsUrl, apiBase, fetchImpl, WebSocketImpl, httpTimeoutMs });
+    this.providerName = category === 'spot' ? 'bybit' : 'bybit-' + category;
+    this.canonicalSymbols = new Map();
     this.subscriptions = new Set();
     this.socket = null;
     this.retry = 0;
@@ -43,20 +48,32 @@ class BybitAdapter extends EventEmitter {
     this.heartbeatTimer = null;
   }
 
-  start(items = []) {
+  async start(items = []) {
     this.stopping = false;
     this.subscriptions = new Set();
+    this.canonicalSymbols.clear();
     const fails = [];
     for (const item of items) {
-      // No aliasing, USD/USDT substitution, or derivatives in this pilot.
-      if (item.symbol === item.providerSymbol && ALLOWED.has(item.symbol)) this.subscriptions.add(item.symbol);
-      else fails.push({ symbol: item.providerSymbol, message: 'Not an explicitly supported Bybit spot pair' });
+      const mapping = REFERENCE_MAPPINGS[item.symbol];
+      const valid = this.category === 'spot'
+        ? item.symbol === item.providerSymbol && ALLOWED.has(item.symbol)
+        : mapping?.category === this.category && mapping.providerSymbol === item.providerSymbol;
+      if (!valid) { fails.push({symbol:item.providerSymbol,message:'Unapproved Bybit mapping'}); continue; }
+      if (this.category !== 'spot') {
+        try {
+          const info = await this.request('/v5/market/instruments-info', {symbol:item.providerSymbol});
+          const row = info.result.list.find(x => x.symbol === item.providerSymbol);
+          if (!row || row.status !== 'Trading' || row.contractType !== (this.category === 'inverse' ? 'InversePerpetual' : 'LinearPerpetual')) throw new Error('Instrument is not an active perpetual');
+        } catch { fails.push({symbol:item.providerSymbol,message:'Bybit instrument verification failed'}); continue; }
+      }
+      this.subscriptions.add(item.providerSymbol);
+      this.canonicalSymbols.set(item.providerSymbol,item.symbol);
     }
-    if (fails.length) this.emit('subscription-status', {provider:'bybit', status:'error', fails});
+    if (fails.length) this.emit('subscription-status', {provider:this.providerName, status:'error', fails});
     if (this.subscriptions.size) this.connect();
   }
 
-  state(state) { this.emit('connection', {provider:'bybit', state, timestamp:Date.now()}); }
+  state(state) { this.emit('connection', {provider:this.providerName, state, timestamp:Date.now()}); }
 
   connect() {
     if (this.stopping || this.socket) return;
@@ -64,6 +81,8 @@ class BybitAdapter extends EventEmitter {
     const socket = new this.WebSocketImpl(this.wsUrl, { handshakeTimeout: 10000 });
     this.socket = socket;
     let lastMessage = Date.now();
+    const snapshots = new Map();
+    const sequences = new Map();
     socket.on('open', () => {
       if (this.stopping || this.socket !== socket) return;
       lastMessage = Date.now();
@@ -81,7 +100,7 @@ class BybitAdapter extends EventEmitter {
       try { packet = JSON.parse(String(raw)); } catch { return; }
       lastMessage = Date.now();
       if (packet.op === 'subscribe' && packet.success === false) {
-        this.emit('subscription-status', {provider:'bybit',status:'error',fails:[...this.subscriptions].map(symbol=>({symbol,message:'Bybit subscription rejected'}))});
+        this.emit('subscription-status', {provider:this.providerName,status:'error',fails:[...this.subscriptions].map(symbol=>({symbol,message:'Bybit subscription rejected'}))});
         this.emit('adapter-error', new Error('Bybit subscription rejected'));
         socket.terminate();
         return;
@@ -89,14 +108,25 @@ class BybitAdapter extends EventEmitter {
       if (packet.op === 'subscribe' && packet.success === true) {
         this.retry = 0;
         this.state('LIVE');
-        this.emit('subscription-status', {provider:'bybit',status:'ok',success:[...this.subscriptions]});
+        this.emit('subscription-status', {provider:this.providerName,status:'ok',success:[...this.subscriptions]});
         return;
       }
-      if (packet.type !== 'snapshot' || typeof packet.topic !== 'string' || !packet.topic.startsWith('tickers.')) return;
+      if (!['snapshot','delta'].includes(packet.type) || typeof packet.topic !== 'string' || !packet.topic.startsWith('tickers.')) return;
       const symbol = packet.topic.slice(8);
       if (!this.subscriptions.has(symbol)) return;
-      const quote = normalizeTicker(packet.data, packet.ts, symbol);
-      if (quote) this.emit('price', {symbol, ...quote});
+      if (!packet.data || typeof packet.data !== 'object' || (packet.data.symbol && packet.data.symbol !== symbol)) return;
+      if (this.category === 'spot' && packet.type !== 'snapshot') return;
+      const previous = snapshots.get(symbol);
+      if (packet.type === 'delta' && !previous) return;
+      const seq = Number(packet.cs);
+      if (packet.type === 'delta' && Number.isFinite(seq) && seq <= (sequences.get(symbol) ?? -Infinity)) return;
+      const row = packet.type === 'snapshot' ? packet.data : {...previous,...packet.data};
+      snapshots.set(symbol,row);
+      if (Number.isFinite(seq)) sequences.set(symbol,seq);
+      if (this.category !== 'spot' && packet.type === 'delta' && !['lastPrice','bid1Price','ask1Price'].some(k=>Object.hasOwn(packet.data,k))) return;
+      const quote = normalizeTicker(row, packet.ts, symbol, this.category);
+      if (!quote || (this.category !== 'spot' && (quote.bid == null || quote.ask == null || Date.now()-quote.providerTimestampMs > 5000))) return;
+      this.emit('price', {...quote, symbol:this.canonicalSymbols.get(symbol), source:this.providerName});
     });
     socket.on('error', error => {
       if (!this.stopping && this.socket === socket) this.emit('adapter-error', error);
@@ -126,7 +156,7 @@ class BybitAdapter extends EventEmitter {
 
   async request(path, params) {
     const url = new URL(path, this.apiBase);
-    url.search = new URLSearchParams({category:'spot', ...params}).toString();
+    url.search = new URLSearchParams({category:this.category, ...params}).toString();
     const response = await this.fetchImpl(url, {signal:AbortSignal.timeout(this.httpTimeoutMs)});
     const body = await response.json();
     if (!response.ok || body?.retCode !== 0 || !Array.isArray(body?.result?.list)) throw new Error('Bybit market request failed');
@@ -134,7 +164,9 @@ class BybitAdapter extends EventEmitter {
   }
 
   async fetchLatestPrice({ providerSymbol }) {
-    assertSymbol(providerSymbol);
+    assertSymbol(providerSymbol, this.category);
+    // Derivative REST response time is not an exchange quote timestamp.
+    if (this.category !== 'spot') throw new Error('Executable reference requires live WebSocket quote');
     const body = await this.request('/v5/market/tickers', {symbol:providerSymbol});
     const quote = normalizeTicker(body.result.list.find(row => row.symbol === providerSymbol), body.time, providerSymbol);
     if (!quote) throw new Error('Invalid Bybit ticker');
@@ -144,13 +176,13 @@ class BybitAdapter extends EventEmitter {
   supportsHistory(timeframe) { return Object.hasOwn(INTERVALS, timeframe); }
 
   async fetchHistorical({providerSymbol, timeframe, limit = 160, beforeMs = null}) {
-    assertSymbol(providerSymbol);
+    assertSymbol(providerSymbol, this.category);
     if (!this.supportsHistory(timeframe)) return [];
     const count = Math.max(1, Math.min(1000, Math.trunc(Number(limit) || 160)));
     const params = {symbol:providerSymbol, interval:INTERVALS[timeframe], limit:String(count)};
     if (positive(beforeMs) != null) params.end = String(Math.trunc(Number(beforeMs)) - 1);
     const body = await this.request('/v5/market/kline', params);
-    if (body.result.symbol !== providerSymbol || body.result.category !== 'spot') throw new Error('Bybit history identity mismatch');
+    if (body.result.symbol !== providerSymbol || body.result.category !== this.category) throw new Error('Bybit history identity mismatch');
     const now = Date.now(), step = TIMEFRAME_MS[timeframe], bars = new Map();
     for (const row of body.result.list) {
       if (!Array.isArray(row) || row.length < 6) continue;
