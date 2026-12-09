@@ -7,18 +7,15 @@ const net = require('node:net');
 const path = require('node:path');
 const mongoose = require('mongoose');
 const uri = process.env.MONGODB_URI || '';
-const hostedMt5 = process.env.PR72_MT5_HOSTED_ACCEPTANCE === '1'
- && process.env.GITHUB_ACTIONS === 'true'
- && uri === 'mongodb://127.0.0.1:27017/acg_pr72_browser_e2e?replicaSet=rs0';
-const privateMt5 = (process.env.PR72_MT5_PRIVATE_ACCEPTANCE === '1' || hostedMt5)
+const privateMt5 = process.env.PR72_MT5_PRIVATE_ACCEPTANCE === '1'
  && process.env.MARKET_PROVIDER === 'mt5'
  && process.env.PLATFORM_EVENTS_ENABLED === 'false'
  && process.env.ACG_MONGO_RAILWAY_CUTOVER === 'false'
  && process.env.RECOVERY_SHA === '30254b958b26dccbf0ce8efb0838869b21fcb3ca'
- && (hostedMt5 || /^mongodb:\/\/acg-mt5-pilot-mongo:27017\/acg_mt5_acceptance_\d+\?replicaSet=acg-mt5$/.test(uri));
+ && /^mongodb:\/\/acg-mt5-pilot-mongo:27017\/acg_mt5_acceptance_\d+\?replicaSet=acg-mt5$/.test(uri);
 const localhost = /^mongodb:\/\/127\.0\.0\.1:27017\/acg_pr72_browser_e2e(?:\?|$)/.test(uri);
 if (process.env.CI !== 'true' || process.env.PR72_E2E_DISPOSABLE !== '1'
- || !(process.env.MARKET_PROVIDER === 'mt5' ? privateMt5 : localhost)) throw Error('Disposable recovery guard required');
+ || !(localhost || privateMt5)) throw Error('Disposable recovery guard required');
 const { Tenant } = require('../src/modules/tenancy/tenant.model');
 const { Position } = require('../src/modules/trading/position.model');
 const { TradingAccount } = require('../src/modules/accounts/trading-account.model');
