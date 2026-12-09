@@ -2,6 +2,7 @@
 
 const EventEmitter = require('node:events');
 const { readFile, rename, writeFile } = require('node:fs/promises');
+const { setTimeout: delay } = require('node:timers/promises');
 const { aggregateCanonicalUtcBars } = require('../canonical-history');
 const { TIMEFRAME_MS, candleBucketOpenTimeMs } = require('../market.constants');
 
@@ -95,7 +96,16 @@ class Mt5Adapter extends EventEmitter {
   async #fetchBars(symbol, timeframe, limit, beforeMs) {
     const params = new URLSearchParams({ symbol, timeframe, limit: String(limit) });
     if (beforeMs != null) params.set('beforeMs', String(beforeMs));
-    const body = await this.#request('bars', params);
+    let body;
+    for (let attempt = 0; attempt < 3; attempt += 1) {
+      try {
+        body = await this.#request('bars', params);
+        break;
+      } catch (error) {
+        if (error.statusCode !== 503 || attempt === 2) throw error;
+        await delay(150 * (attempt + 1));
+      }
+    }
     if (!Array.isArray(body.bars)) throw new Error('MT5 bridge returned invalid history');
     const bars = body.bars.filter(bar => validBar(bar, timeframe, beforeMs));
     if (bars.length !== body.bars.length) throw new Error('MT5 bridge returned invalid or misaligned candle data');
@@ -201,7 +211,9 @@ class Mt5Adapter extends EventEmitter {
     const response = await this.fetchImpl(target.toString(), request);
     if (!response.ok) {
       await response.body?.cancel();
-      throw new Error(`MT5 bridge ${path} request failed (${response.status})`);
+      const error = new Error(`MT5 bridge ${path} request failed (${response.status})`);
+      error.statusCode = response.status;
+      throw error;
     }
     return response.json();
   }

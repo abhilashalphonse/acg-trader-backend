@@ -67,6 +67,7 @@ test('rejects future-dated quotes and uses UTC hourly bars for broker daily hist
     { openTimeMs: today, open: 1.15, high: 1.18, low: 1.14, close: 1.17, providerVolume: null },
     { openTimeMs: today + hourMs, open: 1.17, high: 1.20, low: 1.16, close: 1.19, providerVolume: null },
   ];
+  let historyRequests = 0;
   const adapter = new Mt5Adapter({ url, historyUrl, token, fetchImpl: async target => {
     const endpoint = new URL(target);
     if (endpoint.pathname.endsWith('/quotes')) {
@@ -75,6 +76,7 @@ test('rejects future-dated quotes and uses UTC hourly bars for broker daily hist
     assert.equal(endpoint.port, '8766');
     assert.equal(endpoint.searchParams.get('timeframe'), '1h');
     assert.equal(endpoint.searchParams.get('beforeMs'), String(cursor));
+    if (++historyRequests === 1) return new Response(null, { status: 503 });
     return Response.json({ bars: hourlyBars });
   } });
   await assert.rejects(adapter.fetchLatestPrice(subscription), /valid quote/);
@@ -82,6 +84,7 @@ test('rejects future-dated quotes and uses UTC hourly bars for broker daily hist
     openTimeMs: today, closeTimeMs: cursor, open: 1.15, high: 1.20, low: 1.14, close: 1.19,
     providerVolume: null, sourceBarCount: 2, canonicalUtc: true,
   }]);
+  assert.equal(historyRequests, 2);
 });
 
 test('verified PU Prime session starts track New York DST and Friday closes', () => {

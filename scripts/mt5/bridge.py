@@ -181,7 +181,10 @@ class Terminal:
             cutoff = datetime.fromtimestamp(self.clock.broker_ms(before_ms - 1) // 1000, timezone.utc)
             rows = mt5.copy_rates_from(symbol, mt5_timeframe, cutoff, limit)
         if rows is None:
-            raise BrokerUnavailable("Broker history is unavailable")
+            code = mt5.last_error()[0]
+            if code <= -10000:
+                self.close()
+            raise BrokerUnavailable(f"Broker history is unavailable ({code})")
         return [
             {
                 "openTimeMs": stamp,
@@ -196,6 +199,8 @@ class Terminal:
 
 
 class BridgeServer(HTTPServer):
+    request_queue_size = 32
+
     def __init__(self, port, terminal, symbols, token, lane):
         self.terminal = terminal
         self.symbols = frozenset(symbols)
