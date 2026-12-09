@@ -139,7 +139,10 @@ jobs:
           NODE_ENV: test
           LOG_LEVEL: warn
           MARKET_GATEWAY_ENABLED: 'true'
-          MARKET_PROVIDER: twelve-data
+          # Exercise the actual emergency provider in isolated CI. Never use
+          # mocked or synthetic prices to satisfy the executable quote gate.
+          MARKET_PROVIDER: bybit
+          BYBIT_REFERENCE_SYMBOLS: BTCUSD,EURUSD
           MARKET_UNIVERSE_MODE: explicit
           MARKET_SYMBOLS: BTCUSD,EURUSD
           MARKET_CLOSED_CANDLE_RECONCILIATION_ENABLED: 'false'
