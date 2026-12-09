@@ -811,6 +811,10 @@ class CandleEngine {
     const instrument = this.instrumentRegistry?.get?.(symbol);
     if (!instrument?.configured) return false;
 
+    // MT5 history and ticks are authoritative. Missing ticks do not establish
+    // that a broker published a flat candle, even during an open session.
+    if (instrument.provider === 'mt5') return false;
+
     // Twelve Data's spot/aggregate commodity feeds can publish genuine OHLC
     // during the reference futures exchange's daily maintenance break.
     // Never fill gaps in those instruments with copied prices: gaps are not

@@ -16,6 +16,18 @@ class ExecutionPricingService {
     const providerBookValid = Boolean(providerBid && providerAsk && providerAsk >= providerBid);
     const providerSpreadPoints = providerBookValid ? Math.max(0, (providerAsk - providerBid) / tickSize) : null;
     const referencePrice = providerBookValid ? (providerBid + providerAsk) / 2 : last;
+    // MT5 supplies the executable two-sided book. Do not retain the legacy
+    // indicative-feed synthetic spread, markup or rollover transformations.
+    // Missing or crossed quotes are non-executable, never synthesized.
+    if (instrument?.provider === 'mt5' || ['mt5', 'mt5-rest'].includes(raw?.source)) {
+      if (!providerBookValid) return emptyPricing(referencePrice, { pricingModel: 'MT5_NATIVE' });
+      return finalizePricing({
+        referencePrice, bid: providerBid, ask: providerAsk, tickSize,
+        providerSpreadPoints, pricingModel: 'MT5_NATIVE',
+        spreadSource: 'PROVIDER_BOOK', isSyntheticSpread: false,
+        volatilityMultiplier: 1, sessionMultiplier: 1,
+      });
+    }
     const policy = normalizeSpreadPolicy(instrument?.spread);
     const mode = policy.mode;
 
@@ -138,6 +150,11 @@ function executionPriceForVolume({ quote, instrument, side, volume } = {}) {
     pricingModel: quote?.pricingModel || null,
   };
   if (!tickSize || !basePrice || !['BUY', 'SELL'].includes(normalizedSide)) return baseResult;
+
+  // Native MT5 execution uses the same book as the displayed quote, without
+  // legacy artificial volume-band adjustments. Existing non-MT5 products
+  // retain their configured execution policy.
+  if (instrument?.provider === 'mt5' || quote?.pricingModel === 'MT5_NATIVE') return baseResult;
 
   const band = volumeBandFor(instrument?.spread?.volumeBands, volume);
   const extraPoints = Math.max(0, numberValue(band?.extraPoints, 0));

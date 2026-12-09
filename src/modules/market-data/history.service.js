@@ -359,6 +359,9 @@ class MarketHistoryService {
 
   async #loadLocal(symbol, timeframe, limit, beforeMs = null) {
     const filter = { symbol, timeframe, synthetic: mongoose.trusted({ $ne: true }) };
+    // Never use historical records from the previous feed as MT5 fallback or
+    // merge them into a partially captured MT5 provider bar.
+    if (this.instrumentRegistry.provider?.(symbol) === 'mt5') filter.provider = 'mt5';
     if (CANONICAL_UTC_HISTORY_SOURCE[timeframe]) {
       filter.source = mongoose.trusted({ $in: ['LIVE', 'CANONICAL_BACKFILL', 'HYDRATED', 'CORRECTION'] });
     }
