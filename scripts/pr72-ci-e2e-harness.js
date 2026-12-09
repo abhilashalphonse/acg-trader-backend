@@ -34,6 +34,27 @@ if (nativeMt5) {
 }
 if (!process.env.PR72_E2E_PRIVATE_DATA) throw Error('Private runner data path required');
 
+// Optional private acceptance diagnostics: only stage names and durations.
+if (nativeMt5 && process.env.PR72_TRACE_CLOSE === '1') {
+  const timing = require('../src/shared/observability/execution-timing');
+  const original = timing.timeAsync;
+  timing.timeAsync = async (context, stage, work) => {
+    if (context?.operation !== 'MARKET_CLOSE') return original(context, stage, work);
+    const started = Date.now();
+    console.log(JSON.stringify({ closeTrace: 'start', stage }));
+    try {
+      const result = await original(context, stage, work);
+      console.log(JSON.stringify({ closeTrace: 'end', stage, ms: Date.now() - started }));
+      return result;
+    } catch (error) {
+      console.log(JSON.stringify({ closeTrace: 'error', stage, ms: Date.now() - started,
+        code: typeof error.code === 'number' ? error.code : null,
+        labels: error.errorLabels?.filter(label => ['TransientTransactionError', 'UnknownTransactionCommitResult'].includes(label)) || [] }));
+      throw error;
+    }
+  };
+}
+
 const { ensureCriticalIndexes } = require('../src/config/indexes');
 const { syncInstrumentCatalog, enforceCatalogLeveragePolicy } = require('../src/modules/instruments/instrument-catalog.service');
 const { Tenant } = require('../src/modules/tenancy/tenant.model');
