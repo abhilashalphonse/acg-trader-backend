@@ -69,3 +69,38 @@ test('history validates identity, exclusive cursor, OHLC and ascending order', a
   assert.equal(bars[0].providerVolume,4);
   await assert.rejects(adapter.fetchLatestPrice({providerSymbol:'BTCUSD'}),/Unsupported/);
 });
+
+const { resolveReferenceMapping } = require('../src/modules/market-data/bybit-reference-mappings');
+test('reference cutover requires explicit canonical symbol approval and asset class', () => {
+  assert.equal(resolveReferenceMapping('EURUSD','FOREX',new Set()),null);
+  assert.equal(resolveReferenceMapping('EURUSD','CRYPTO',new Set(['EURUSD'])),null);
+  assert.deepEqual(resolveReferenceMapping('EURUSD','FOREX',new Set(['EURUSD'])),{category:'linear',providerSymbol:'EURUSDUSDT',assetClass:'FOREX'});
+  assert.equal(resolveReferenceMapping('USDCHF','FOREX',new Set(['USDCHF'])),null);
+});
+test('linear reference verifies active contract, routes snapshot and delta, rejects REST as execution freshness', async () => {
+  const adapter=new BybitAdapter({category:'linear',WebSocketImpl:FakeSocket,fetchImpl:async url=>{
+    assert.equal(url.pathname,'/v5/market/instruments-info');
+    assert.equal(url.searchParams.get('category'),'linear');
+    return {ok:true,json:async()=>({retCode:0,result:{list:[{symbol:'EURUSDUSDT',status:'Trading',contractType:'LinearPerpetual'}]}})};
+  }});
+  const ticks=[];
+  adapter.on('price',x=>ticks.push(x));
+  await adapter.start([{symbol:'EURUSD',providerSymbol:'EURUSDUSDT'}]);
+  const socket=FakeSocket.last;
+  socket.emit('open');
+  assert.deepEqual(socket.sent[0],{op:'subscribe',args:['tickers.EURUSDUSDT']});
+  const now=Date.now();
+  const packet=(type,data,cs)=>socket.emit('message',JSON.stringify({topic:'tickers.EURUSDUSDT',type,ts:now,cs,data}));
+  packet('delta',{lastPrice:'1.1'},1);
+  assert.equal(ticks.length,0);
+  packet('snapshot',{symbol:'EURUSDUSDT',lastPrice:'1.1',bid1Price:'1.0999',ask1Price:'1.1001'},2);
+  packet('delta',{lastPrice:'1.1001'},3);
+  packet('delta',{lastPrice:'1.9'},2);
+  packet('delta',{fundingRate:'0.01'},4);
+  assert.equal(ticks.length,2);
+  assert.equal(ticks[1].symbol,'EURUSD');
+  assert.equal(ticks[1].source,'bybit-linear');
+  assert.equal(ticks[1].price,1.1001);
+  await assert.rejects(adapter.fetchLatestPrice({providerSymbol:'EURUSDUSDT'}),/live WebSocket/);
+  await adapter.stop();
+});
