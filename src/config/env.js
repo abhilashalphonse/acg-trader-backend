@@ -74,7 +74,8 @@ const schema = z.object({
   PLATFORM_SNAPSHOT_COALESCE_MS: positiveInt(5000),
   MARKET_GATEWAY_ENABLED: booleanFromEnv.default(true),
   INDIA_MARKET_ENABLED: booleanFromEnv.default(false),
-  MARKET_PROVIDER: z.enum(['twelve-data', 'multi']).default('twelve-data'),
+  BYBIT_PUBLIC_DISPLAY_AUTHORIZED: booleanFromEnv.default(false),
+  MARKET_PROVIDER: z.enum(['twelve-data', 'multi', 'bybit']).default('twelve-data'),
   MARKET_UNIVERSE_MODE: z.enum(['catalog', 'explicit']).default('catalog'),
   MARKET_SYMBOLS: z.string().default('EURUSD,XAUUSD'),
   MARKET_CANDLE_TIMEFRAMES: z.string().default('1m,5m,15m,30m,1h,4h,1d,1w'),
@@ -179,6 +180,7 @@ if (raw.ACG_MONGO_RAILWAY_CUTOVER && (!raw.RAILWAY_MONGODB_URI || /</.test(raw.R
 }
 
 if (raw.NODE_ENV === 'production') {
+  if (raw.MARKET_PROVIDER === 'bybit' && !raw.BYBIT_PUBLIC_DISPLAY_AUTHORIZED) throw new Error('Bybit commercial display authorization is required');
   if (raw.TRADING_API_ENABLED !== true) throw new Error('TRADING_API_ENABLED must be true in production');
   if (raw.MARKET_GATEWAY_ENABLED !== true) throw new Error('MARKET_GATEWAY_ENABLED must be true in production');
   if (resolvedPlatformEventsEnabled !== true) throw new Error('PLATFORM_EVENTS_ENABLED must resolve true in production');
