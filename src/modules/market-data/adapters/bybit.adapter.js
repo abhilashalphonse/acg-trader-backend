@@ -64,13 +64,19 @@ class BybitAdapter extends EventEmitter {
           const info = await this.request('/v5/market/instruments-info', {symbol:item.providerSymbol});
           const row = info.result.list.find(x => x.symbol === item.providerSymbol);
           if (!row || row.status !== 'Trading' || row.contractType !== (this.category === 'inverse' ? 'InversePerpetual' : 'LinearPerpetual')) throw new Error('Instrument is not an active perpetual');
-        } catch { fails.push({symbol:item.providerSymbol,message:'Bybit instrument verification failed'}); continue; }
+        } catch (error) {
+          const detail = Number.isInteger(error?.statusCode) ? `HTTP ${error.statusCode}` : Number.isInteger(error?.retCode) ? `retCode ${error.retCode}` : 'metadata unavailable';
+          fails.push({symbol:item.providerSymbol,message:'Bybit instrument verification failed: ' + detail});
+          this.emit('adapter-error', Object.assign(new Error('Bybit metadata check failed: ' + detail), {provider:this.providerName, code:'BYBIT_METADATA_UNAVAILABLE', statusCode:error?.statusCode}));
+          continue;
+        }
       }
       this.subscriptions.add(item.providerSymbol);
       this.canonicalSymbols.set(item.providerSymbol,item.symbol);
     }
     if (fails.length) this.emit('subscription-status', {provider:this.providerName, status:'error', fails});
     if (this.subscriptions.size) this.connect();
+    else this.state('ERROR');
   }
 
   state(state) { this.emit('connection', {provider:this.providerName, state, timestamp:Date.now()}); }
@@ -158,8 +164,9 @@ class BybitAdapter extends EventEmitter {
     const url = new URL(path, this.apiBase);
     url.search = new URLSearchParams({category:this.category, ...params}).toString();
     const response = await this.fetchImpl(url, {signal:AbortSignal.timeout(this.httpTimeoutMs)});
+    if (!response.ok) throw Object.assign(new Error('Bybit market HTTP request rejected'), {statusCode:response.status});
     const body = await response.json();
-    if (!response.ok || body?.retCode !== 0 || !Array.isArray(body?.result?.list)) throw new Error('Bybit market request failed');
+    if (body?.retCode !== 0 || !Array.isArray(body?.result?.list)) throw Object.assign(new Error('Bybit market response rejected'), {retCode:body?.retCode});
     return body;
   }
 
