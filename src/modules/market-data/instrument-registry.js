@@ -30,10 +30,11 @@ function freezeSessionOverrides(value) {
 }
 
 class InstrumentRegistry {
-  constructor({ symbols, defaultMaxQuoteAgeMs, logger }) {
+  constructor({ symbols, defaultMaxQuoteAgeMs, logger, bybitEnabled = false }) {
     this.symbols = symbols.map(normalizeSymbol);
     this.defaultMaxQuoteAgeMs = defaultMaxQuoteAgeMs;
     this.logger = logger;
+    this.bybitEnabled = bybitEnabled;
     this.items = new Map();
   }
 
@@ -97,8 +98,11 @@ class InstrumentRegistry {
     const accelpixSymbol = mapValue(doc.providerMappings, 'accelpix');
     const twelveDataSymbol = mapValue(doc.providerMappings, 'twelveData')
       || mapValue(doc.providerMappings, 'twelve-data');
-    const provider = accelpixSymbol ? 'accelpix' : 'twelve-data';
-    const providerSymbol = accelpixSymbol
+    const bybitSymbol = mapValue(doc.providerMappings, 'bybit');
+    const bybitAllowed = this.bybitEnabled && doc.executionEnabled === false && doc.assetClass === 'CRYPTO'
+      && doc.quoteCurrency === 'USDT' && bybitSymbol === symbol && ['BTCUSDT','ETHUSDT','SOLUSDT','XRPUSDT'].includes(symbol);
+    const provider = bybitAllowed ? 'bybit' : accelpixSymbol ? 'accelpix' : 'twelve-data';
+    const providerSymbol = (bybitAllowed ? bybitSymbol : null) || accelpixSymbol
       || twelveDataSymbol
       || defaultTwelveDataSymbol(symbol);
 
