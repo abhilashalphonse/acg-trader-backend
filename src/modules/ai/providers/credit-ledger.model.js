@@ -31,8 +31,8 @@ const eventSchema=new Schema({_id:hash,tenantId:id,actorId:id,walletId:hash,
   pendingReversals:{type:Number,required:true,default:0,min:0,validate:Number.isSafeInteger},
   reversed:{...amount,default:'0'},occurredAtMs:time},options);
 eventSchema.index({walletId:1,revision:1},{unique:true});
-function immutable(next){next(Error('Credit journal is append-only'));}
-eventSchema.pre('save',function(next){if(this.isNew)return next();immutable(next);});
+function immutable(){throw Error('Credit journal is append-only');}
+eventSchema.pre('save',function (){if(this.isNew)return;immutable();});
 for(const op of ['updateOne','updateMany','findOneAndUpdate','replaceOne','findOneAndReplace','deleteMany','findOneAndDelete','bulkWrite'])eventSchema.pre(op,immutable);
 eventSchema.pre('deleteOne',{document:true,query:true},immutable);
 const AiCreditWallet=mongoose.models.AiCreditWallet||mongoose.model('AiCreditWallet',walletSchema);
