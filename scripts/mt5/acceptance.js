@@ -18,7 +18,9 @@ assert.match(uri, /^mongodb:\/\/acg-mt5-pilot-mongo:27017\/acg_mt5_acceptance_\d
 assert.equal(process.env.MARKET_PROVIDER, 'mt5');
 assert.equal(process.env.PLATFORM_EVENTS_ENABLED, 'false');
 assert.equal(process.env.TWELVE_DATA_API_KEY, undefined);
-const host = 'http://127.0.0.1:4101';
+const port = Number(process.env.MT5_ACCEPTANCE_PORT || 4101);
+assert.ok(Number.isInteger(port) && port >= 4101 && port <= 4199, 'Isolated acceptance port required');
+const host = `http://127.0.0.1:${port}`;
 const symbols = ['EURUSD', 'XAUUSD', 'US500', 'BTCUSD'];
 
 async function request(path, status, { token, body } = {}) {
@@ -32,7 +34,7 @@ async function request(path, status, { token, body } = {}) {
 }
 
 async function streamAndHistory(token) {
-  const socket = new WebSocket('ws://127.0.0.1:4101/v1/ws', ['acg-trader', `auth.${token}`]);
+  const socket = new WebSocket(`ws://127.0.0.1:${port}/v1/ws`, ['acg-trader', `auth.${token}`]);
   const events = new Map(symbols.map(symbol => [symbol, []]));
   let subscription;
   socket.on('message', raw => {
@@ -73,6 +75,14 @@ async function streamAndHistory(token) {
       assert.ok(series.length, `${symbol} WebSocket quotes`);
       assert.ok(series.every((tick, i) => !i || tick.sequence > series[i - 1].sequence));
       assert.ok(series.every(tick => Math.abs(tick.receivedAtMs - tick.providerTimestampMs) < 5000));
+      for (const tick of series) {
+        assert.equal(tick.pricingModel, 'MT5_NATIVE');
+        assert.equal(tick.isSyntheticSpread, false);
+        assert.ok(Number.isFinite(tick.bid) && tick.bid > 0 && tick.ask >= tick.bid);
+        assert.ok(Number.isFinite(tick.spreadPoints) && Number.isFinite(tick.providerSpreadPoints));
+        assert.ok(Math.abs(tick.spreadPoints - tick.providerSpreadPoints) < 1e-7);
+        if (symbol === 'EURUSD') assert.equal(tick.price, tick.bid, 'Bid-based EURUSD chart price');
+      }
     }
     console.log(JSON.stringify({ weeklyBars: Object.fromEntries(results.map(result => [result.symbol, result.candles.length])), liveTicksDuringHistory: overlap,
       historyWallMs: finishedAt - requestedAt, websocketTicks: Object.fromEntries([...events].map(([key, rows]) => [key, rows.length])) }));
@@ -120,6 +130,20 @@ async function main() {
       const deals = await Deal.find({ accountId, symbol }).lean();
       assert.equal(deals.length, 2);
       assert.ok(deals.every(deal => deal.quoteSource === 'mt5' && Number(deal.price.toString()) > 0));
+      const tickSize = Number(instrument.tickSize.toString());
+      for (const deal of deals) {
+        assert.equal(deal.pricingModel, 'MT5_NATIVE');
+        assert.equal(Number(deal.liquidityAdjustmentPoints.toString()), 0);
+        const bid = Number(deal.executionBid?.toString());
+        const ask = Number(deal.executionAsk?.toString());
+        const price = Number(deal.price.toString());
+        assert.ok(Number.isFinite(bid) && bid > 0 && ask >= bid);
+        assert.ok(Math.abs(price - (deal.side === 'BUY' ? ask : bid)) < Math.max(tickSize * 1e-6, 1e-12));
+        const spread = Number(deal.spreadPoints?.toString());
+        const providerSpread = Number(deal.providerSpreadPoints?.toString());
+        assert.ok(Number.isFinite(spread) && Number.isFinite(providerSpread));
+        assert.ok(Math.abs(spread - providerSpread) < 1e-7);
+      }
       assert.equal((await Position.findById(open.position.id)).status, 'CLOSED');
       console.log(JSON.stringify({ symbol, marketOpen: command.side, idempotentReplay: true, marketClose: true, deals: deals.length, source: 'mt5' }));
     }
