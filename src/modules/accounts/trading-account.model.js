@@ -103,9 +103,8 @@ const tradingAccountSchema = new Schema({
   optimisticConcurrency: true,
 });
 
-tradingAccountSchema.pre('validate', function requireOwner(next) {
+tradingAccountSchema.pre('validate', function requireOwner() {
   if (!this.userId && !this.ownerExternalRef) this.invalidate('ownerExternalRef', 'Either userId or ownerExternalRef is required');
-  next();
 });
 
 tradingAccountSchema.index({ tenantId: 1, accountCode: 1 }, { unique: true });
