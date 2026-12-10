@@ -4,19 +4,21 @@ const assert=require('node:assert/strict');
 const express=require('express');
 const {EventEmitter}=require('node:events');
 const {createPublicMarketRouter,publicQuote,publicCandle}=require('../../src/modules/market-data/public-market.routes');
-const real={symbol:'EURUSD',timeframe:'1m',openTimeMs:1700000000000,closeTimeMs:1700000060000,open:1.1,high:1.2,low:1.0,close:1.15,synthetic:false,providerSymbol:'PRIVATE',accountId:'PRIVATE'};
+const real={symbol:'EURUSD',timeframe:'1m',openTimeMs:1700000000000,closeTimeMs:1700000060000,open:1.1,high:1.2,low:1.0,close:1.15,synthetic:false,provider:'mt5',providerSymbol:'PRIVATE',accountId:'PRIVATE'};
 test('public market serialization strips internal fields and synthetic bars',()=>{
  assert.equal(publicCandle({...real,synthetic:true}),null);
  assert.equal(publicCandle({...real,source:'SYNTHETIC'}),null);
  assert.equal(publicCandle(real).close,1.15);
+ assert.equal(publicCandle({...real,provider:'twelve-data'}),null);
+ assert.equal(publicQuote({symbol:'EURUSD',last:1.1,source:'twelve-data'}),null);
  assert.equal(publicCandle(real).providerSymbol,undefined);
- assert.equal(publicQuote({symbol:'EURUSD',last:1.1,accountId:'PRIVATE'}).accountId,undefined);
+ assert.equal(publicQuote({symbol:'EURUSD',last:1.1,source:'mt5',providerTimestampMs:1700000000000,accountId:'PRIVATE'}).accountId,undefined);
 });
 test('public market is opt-in and only serves allowed MT5 display data',async()=>{
  const bus=new EventEmitter();
  const runtime={enabled:true,symbols:['EURUSD','BTCUSD'],timeframes:['1m'],eventBus:bus,
  instrumentRegistry:{get:s=>({symbol:s,configured:true,provider:'mt5',chartEnabled:true,status:'ACTIVE',name:s,timezone:'UTC',tradingSessions:[],providerSymbol:'PRIVATE'})},
- quoteStore:{get:s=>({symbol:s,last:1.1,providerSymbol:'PRIVATE'})},
+ quoteStore:{get:s=>({symbol:s,last:1.1,source:'mt5',providerTimestampMs:1700000000000,providerSymbol:'PRIVATE'})},
  candleEngine:{getCurrent:()=>real,getLastClosed:()=>null},
  historyService:{getCandlePage:async()=>({candles:[real,{...real,openTimeMs:1700000060000,synthetic:true}],hasMore:false,nextBefore:null})}};
  const app=express();app.use('/off',createPublicMarketRouter(runtime,{}));

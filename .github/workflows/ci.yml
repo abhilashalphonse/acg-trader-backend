@@ -5,6 +5,8 @@ on:
   pull_request:
     branches:
       - main
+      - mt5/production-recovery
+      - ci/mt5-alternative-existing-acceptance
 
 jobs:
   test:

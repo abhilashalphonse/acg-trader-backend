@@ -16,12 +16,12 @@ function pick(value, keys) {
   return Object.fromEntries(keys.filter(key => value?.[key] !== undefined).map(key => [key, value[key]]));
 }
 function publicQuote(value) {
-  if (!value || !Number.isFinite(Number(value.last ?? value.price)) || Number(value.last ?? value.price) <= 0) return null;
+  if (!value || !['mt5','mt5-rest'].includes(value.source) || !Number.isFinite(Number(value.providerTimestampMs)) || Number(value.providerTimestampMs)<=0 || !Number.isFinite(Number(value.last ?? value.price)) || Number(value.last ?? value.price) <= 0) return null;
   return pick(value, ['symbol','sequence','price','last','bid','ask','mid','spread','timeMs','providerTimestampMs','receivedAtMs','isStale','sessionOpen','change','changePercent','previousClose','dayVolume']);
 }
 function publicCandle(value) {
-  if (!value || value.synthetic === true || value.source === 'SYNTHETIC') return null;
-  if (!['open','high','low','close'].every(k => Number.isFinite(Number(value[k])) && Number(value[k]) > 0) || !Number.isFinite(Number(value.openTimeMs))) return null;
+  if (!value || !['mt5','mt5-rest'].includes(value.provider) || value.synthetic === true || value.source === 'SYNTHETIC') return null;
+  if (!['open','high','low','close'].every(k => Number.isFinite(Number(value[k])) && Number(value[k]) > 0) || (!Number.isFinite(Number(value.openTimeMs)) || Number(value.openTimeMs)<=0)) return null;
   return pick(value, ['symbol','timeframe','time','openTimeMs','closeTimeMs','open','high','low','close','tickCount','providerVolume','displayVolume','volumeSource','volumeMode','complete','synthetic','stateEpoch','stateVersion']);
 }
 
@@ -95,6 +95,7 @@ function createPublicMarketRouter(runtime, settings = process.env) {
     for(const s of watch)send('market.quote',publicQuote(runtime.quoteStore.get(s)));
     const matches=c=>c?.symbol===symbol&&c.timeframe===timeframe;
     send('market.candle.update',publicCandle(runtime.candleEngine.getCurrent(symbol,timeframe)));
+    on('market.status',status=>{if(status?.state==='STOPPED'){cleanup();res.end();}});
     on('market.quote',quote=>{if(selected.has(quote?.symbol))pending.set('q:'+quote.symbol,['market.quote',publicQuote(quote)]);});
     on('market.candle.update',c=>{if(matches(c))pending.set('c',['market.candle.update',publicCandle(c)]);});
     for(const type of ['market.candle.closed','market.candle.corrected'])on(type,c=>{
