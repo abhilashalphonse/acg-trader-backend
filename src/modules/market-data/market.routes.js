@@ -6,14 +6,14 @@ const { requireTraderSession } = require('../auth/auth.middleware');
 const { normalizeSymbol, clampInteger, resolveCandleVolume } = require('./market.utils');
 const { filterBarsToTradingSession } = require('./history.service');
 
-function createMarketRouter(runtime, authService = null) {
+function createMarketRouter(runtime, authService = null, publicPolicy = null) {
   const router = express.Router();
 
-  router.get('/status', (_req, res) => {
+  if (!publicPolicy) router.get('/status', (_req, res) => {
     res.json(runtime.health());
   });
 
-  router.get('/quotes', (req, res) => {
+  if (!publicPolicy) router.get('/quotes', (req, res) => {
     requireEnabled(runtime);
     const requested = String(req.query.symbols || '')
       .split(',')
@@ -31,7 +31,7 @@ function createMarketRouter(runtime, authService = null) {
     });
   });
 
-  router.post('/quote/refresh', authService ? requireTraderSession(authService) : (_req, _res, next) => next(), async (req, res) => {
+  if (!publicPolicy) router.post('/quote/refresh', authService ? requireTraderSession(authService) : (_req, _res, next) => next(), async (req, res) => {
     requireEnabled(runtime);
     const symbol = normalizeSymbol(req.body?.symbol);
     validateSymbols(runtime, [symbol]);
@@ -49,9 +49,12 @@ function createMarketRouter(runtime, authService = null) {
     requireEnabled(runtime);
     const symbol = normalizeSymbol(req.query.symbol);
     const timeframe = String(req.query.timeframe || '').toLowerCase();
-    const limit = clampInteger(req.query.limit, 1, 1000, 160);
+    const limit = clampInteger(req.query.limit, 1, publicPolicy ? 500 : 1000, 160);
     const beforeMs = parseOptionalHistoryCursor(req.query.before);
 
+    if (publicPolicy && !publicPolicy.allows(symbol)) {
+      throw new AppError('Market is not available for public charting', {statusCode:404,code:'PUBLIC_MARKET_NOT_AVAILABLE'});
+    }
     validateSymbols(runtime, [symbol]);
     if (!runtime.timeframes.includes(timeframe)) {
       throw new AppError(`Unsupported timeframe: ${timeframe || '(missing)'}`, {
@@ -61,6 +64,8 @@ function createMarketRouter(runtime, authService = null) {
       });
     }
 
+    const release = publicPolicy ? publicPolicy.acquireHistory() : () => {};
+    try {
     const hydration = beforeMs == null
       ? runtime.candleEngine.beginHydration?.(symbol, timeframe)
       : null;
@@ -135,13 +140,14 @@ function createMarketRouter(runtime, authService = null) {
       symbol,
       timeframe,
       volumeMode: candles[0]?.volumeMode || null,
-      candles,
+      candles: publicPolicy ? candles.map(publicPolicy.candle).filter(Boolean) : candles,
       pagination: {
         hasMore: Boolean(hasMore && Number.isFinite(nextBefore)),
         nextBefore: Number.isFinite(nextBefore) ? nextBefore : null,
         limit,
       },
     });
+    } finally { release(); }
   });
 
   return router;
