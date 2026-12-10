@@ -9,16 +9,24 @@ on:
         description: 'Optional companion PR number; otherwise companion main'
         type: string
         default: ''
+      provider:
+        description: 'Acceptance provider (mt5 or twelve-data)'
+        type: choice
+        options: [mt5, twelve-data]
+        default: mt5
   workflow_call:
     inputs:
       peer_pr:
+        type: string
+        default: ''
+      provider:
         type: string
         default: ''
     secrets:
       ACG_E2E_REPO_READ_TOKEN:
         required: true
       ACG_E2E_TWELVE_DATA_API_KEY:
-        required: true
+        required: false
 
 permissions:
   contents: read
@@ -30,16 +38,28 @@ concurrency:
 jobs:
   dual-commit-acceptance:
     runs-on: ubuntu-latest
+    environment: ${{ (inputs.provider || (contains(github.event.pull_request.body || '', 'ACG-ACCEPTANCE-PROVIDER: mt5') && 'mt5') || vars.ACG_E2E_MARKET_PROVIDER || 'twelve-data') == 'mt5' && 'mt5-release-acceptance' || 'legacy-release-acceptance' }}
+    env:
+      PAIRED_PROVIDER: ${{ inputs.provider || (contains(github.event.pull_request.body || '', 'ACG-ACCEPTANCE-PROVIDER: mt5') && 'mt5') || vars.ACG_E2E_MARKET_PROVIDER || 'twelve-data' }}
     timeout-minutes: 25
     steps:
       - name: Require protected unattended acceptance credentials
         env:
           REPO_TOKEN: ${{ secrets.ACG_E2E_REPO_READ_TOKEN }}
-          PROVIDER_KEY: ${{ secrets.ACG_E2E_TWELVE_DATA_API_KEY }}
+          PROVIDER_KEY: ${{ env.PAIRED_PROVIDER == 'twelve-data' && secrets.ACG_E2E_TWELVE_DATA_API_KEY || '' }}
+          MT5_LIVE: ${{ env.PAIRED_PROVIDER == 'mt5' && secrets.ACG_E2E_MT5_BRIDGE_URL || '' }}
+          MT5_HISTORY: ${{ env.PAIRED_PROVIDER == 'mt5' && secrets.ACG_E2E_MT5_HISTORY_URL || '' }}
+          MT5_TOKEN: ${{ env.PAIRED_PROVIDER == 'mt5' && secrets.ACG_E2E_MT5_BRIDGE_TOKEN || '' }}
+          MT5_MAP: ${{ env.PAIRED_PROVIDER == 'mt5' && secrets.ACG_E2E_MT5_SYMBOL_MAP || '' }}
         run: |
-          if [ -z "$REPO_TOKEN" ] || [ -z "$PROVIDER_KEY" ]; then
-            echo "::error::BLOCKED: Configure ACG_E2E_REPO_READ_TOKEN (cross-repo read) and ACG_E2E_TWELVE_DATA_API_KEY as protected CI secrets in both repositories."
-            exit 1
+          case "$PAIRED_PROVIDER" in mt5|twelve-data) ;; *) echo "::error::Unsupported acceptance provider"; exit 1;; esac
+          test -n "$REPO_TOKEN" || { echo "::error::Missing protected cross-repository read token"; exit 1; }
+          if [ "$PAIRED_PROVIDER" = mt5 ]; then
+            test -n "$MT5_LIVE" && test -n "$MT5_HISTORY" && test -n "$MT5_TOKEN" && test -n "$MT5_MAP" || { echo "::error::BLOCKED: Configure dedicated read-only MT5 acceptance feed in protected environment"; exit 1; }
+            case "$MT5_LIVE" in https://*) ;; *) exit 1;; esac
+            case "$MT5_HISTORY" in https://*) ;; *) exit 1;; esac
+          else
+            test -n "$PROVIDER_KEY" || { echo "::error::Missing protected Twelve Data acceptance key"; exit 1; }
           fi
 
       - name: Resolve immutable pair without draft or fixed-PR dependencies
@@ -139,7 +159,14 @@ jobs:
           NODE_ENV: test
           LOG_LEVEL: warn
           MARKET_GATEWAY_ENABLED: 'true'
-          MARKET_PROVIDER: twelve-data
+          MARKET_PROVIDER: ${{ env.PAIRED_PROVIDER }}
+          PR72_MT5_HOSTED_ACCEPTANCE: ${{ env.PAIRED_PROVIDER == 'mt5' && '1' || '0' }}
+          ACG_MONGO_RAILWAY_CUTOVER: 'false'
+          MARKET_MT5_BRIDGE_URL: ${{ env.PAIRED_PROVIDER == 'mt5' && secrets.ACG_E2E_MT5_BRIDGE_URL || '' }}
+          MARKET_MT5_HISTORY_URL: ${{ env.PAIRED_PROVIDER == 'mt5' && secrets.ACG_E2E_MT5_HISTORY_URL || '' }}
+          MARKET_MT5_BRIDGE_TOKEN: ${{ env.PAIRED_PROVIDER == 'mt5' && secrets.ACG_E2E_MT5_BRIDGE_TOKEN || '' }}
+          MARKET_MT5_SYMBOL_MAP: ${{ env.PAIRED_PROVIDER == 'mt5' && secrets.ACG_E2E_MT5_SYMBOL_MAP || '' }}
+          MARKET_MT5_CURSOR_FILE: ${{ runner.temp }}/pr72-mt5-cursor.json
           MARKET_UNIVERSE_MODE: explicit
           MARKET_SYMBOLS: BTCUSD,EURUSD
           MARKET_CLOSED_CANDLE_RECONCILIATION_ENABLED: 'false'
@@ -150,10 +177,15 @@ jobs:
           WEEKEND_HOLDING_ENFORCEMENT: 'false'
           WEEKEND_WORKER_ENABLED: 'false'
           CORS_ORIGINS: http://127.0.0.1:5174
-          TWELVE_DATA_API_KEY: ${{ secrets.ACG_E2E_TWELVE_DATA_API_KEY }}
+          TWELVE_DATA_API_KEY: ${{ env.PAIRED_PROVIDER == 'twelve-data' && secrets.ACG_E2E_TWELVE_DATA_API_KEY || '' }}
           PR72_E2E_PRIVATE_DATA: ${{ runner.temp }}/pr72-private-fixtures.json
         run: |
-          (cd backend && node scripts/pr72-ci-e2e-harness.js > "${{ runner.temp }}/pr72-backend.log" 2>&1) &
+          if [ "$PAIRED_PROVIDER" = mt5 ]; then
+            unset TWELVE_DATA_API_KEY
+          else
+            unset MARKET_MT5_BRIDGE_URL MARKET_MT5_HISTORY_URL MARKET_MT5_BRIDGE_TOKEN MARKET_MT5_SYMBOL_MAP MARKET_MT5_CURSOR_FILE
+          fi
+          (cd backend && exec node scripts/pr72-ci-e2e-harness.js > "${{ runner.temp }}/pr72-backend.log" 2>&1) &
           echo $! > "${{ runner.temp }}/pr72-backend.pid"
           for i in $(seq 1 80); do
             if curl -fsS http://127.0.0.1:4000/health/live >/dev/null 2>&1 && test -s "${{ runner.temp }}/pr72-private-fixtures.json"; then
@@ -163,7 +195,7 @@ jobs:
             sleep 2
           done
           echo "::error::Isolated backend failed health/fixture startup; check private runner log, not production."
-          grep -E 'PR72_E2E_HARNESS_ERROR|ACG Trader backend failed|Error:' "${{ runner.temp }}/pr72-backend.log" | head -8 || true
+          if [ "$PAIRED_PROVIDER" != mt5 ]; then grep -E 'PR72_E2E_HARNESS_ERROR|ACG Trader backend failed|Error:' "${{ runner.temp }}/pr72-backend.log" | head -8 || true; fi
           exit 1
 
       - name: Boot exact frontend commit with real API and WebSocket endpoints
@@ -183,6 +215,7 @@ jobs:
           CI: 'true'
           PR72_E2E_DISPOSABLE: '1'
           PR72_E2E_PRIVATE_DATA: ${{ runner.temp }}/pr72-private-fixtures.json
+          PR72_MARKET_PROVIDER: ${{ env.PAIRED_PROVIDER }}
           PR72_E2E_REPORT: ${{ runner.temp }}/pr72-e2e-result.json
           PR72_BACKEND_SHA: ${{ steps.commits.outputs.backend_sha }}
           PR72_FRONTEND_SHA: ${{ steps.commits.outputs.frontend_sha }}
@@ -190,6 +223,7 @@ jobs:
 
       - name: Read-only financial and rollback guard on disposable database
         env:
+          CI: 'true'
           PR72_READONLY_RELEASE_AUDIT: '1'
           PR72_E2E_DISPOSABLE: '1'
           MONGODB_URI: mongodb://127.0.0.1:27017/acg_pr72_browser_e2e?replicaSet=rs0
@@ -200,7 +234,7 @@ jobs:
         uses: actions/checkout@v4
         with:
           repository: abhilashalphonse/acg-trader-backend
-          ref: 08acc9c581c557f292d158a93d547df279d1e99c
+          ref: ${{ env.PAIRED_PROVIDER == 'mt5' && '30254b958b26dccbf0ce8efb0838869b21fcb3ca' || '08acc9c581c557f292d158a93d547df279d1e99c' }}
           path: recovery
           token: ${{ secrets.ACG_E2E_REPO_READ_TOKEN }}
           persist-credentials: false
@@ -213,17 +247,29 @@ jobs:
           NODE_ENV: test
           LOG_LEVEL: warn
           MARKET_GATEWAY_ENABLED: 'true'
-          MARKET_PROVIDER: twelve-data
+          MARKET_PROVIDER: ${{ env.PAIRED_PROVIDER }}
+          PR72_MT5_HOSTED_ACCEPTANCE: ${{ env.PAIRED_PROVIDER == 'mt5' && '1' || '0' }}
+          ACG_MONGO_RAILWAY_CUTOVER: 'false'
+          MARKET_MT5_BRIDGE_URL: ${{ env.PAIRED_PROVIDER == 'mt5' && secrets.ACG_E2E_MT5_BRIDGE_URL || '' }}
+          MARKET_MT5_HISTORY_URL: ${{ env.PAIRED_PROVIDER == 'mt5' && secrets.ACG_E2E_MT5_HISTORY_URL || '' }}
+          MARKET_MT5_BRIDGE_TOKEN: ${{ env.PAIRED_PROVIDER == 'mt5' && secrets.ACG_E2E_MT5_BRIDGE_TOKEN || '' }}
+          MARKET_MT5_SYMBOL_MAP: ${{ env.PAIRED_PROVIDER == 'mt5' && secrets.ACG_E2E_MT5_SYMBOL_MAP || '' }}
+          MARKET_MT5_CURSOR_FILE: ${{ runner.temp }}/pr72-mt5-cursor.json
           MARKET_UNIVERSE_MODE: explicit
           MARKET_SYMBOLS: BTCUSD,EURUSD
           TRADING_API_ENABLED: 'true'
           PLATFORM_EVENTS_ENABLED: 'false'
           NEWS_TRADING_ENFORCEMENT: 'false'
           WEEKEND_HOLDING_ENFORCEMENT: 'false'
-          TWELVE_DATA_API_KEY: ${{ secrets.ACG_E2E_TWELVE_DATA_API_KEY }}
+          TWELVE_DATA_API_KEY: ${{ env.PAIRED_PROVIDER == 'twelve-data' && secrets.ACG_E2E_TWELVE_DATA_API_KEY || '' }}
           RECOVERY_CHECKOUT: recovery
-          RECOVERY_SHA: 08acc9c581c557f292d158a93d547df279d1e99c
+          RECOVERY_SHA: ${{ env.PAIRED_PROVIDER == 'mt5' && '30254b958b26dccbf0ce8efb0838869b21fcb3ca' || '08acc9c581c557f292d158a93d547df279d1e99c' }}
         run: |
+          if [ "$PAIRED_PROVIDER" = mt5 ]; then
+            unset TWELVE_DATA_API_KEY
+          else
+            unset MARKET_MT5_BRIDGE_URL MARKET_MT5_HISTORY_URL MARKET_MT5_BRIDGE_TOKEN MARKET_MT5_SYMBOL_MAP MARKET_MT5_CURSOR_FILE
+          fi
           for name in frontend backend; do
             file="${{ runner.temp }}/pr72-$name.pid"
             if test -f "$file"; then
@@ -232,7 +278,12 @@ jobs:
               kill "$pid" 2>/dev/null || true
             fi
           done
-          sleep 3
+          for i in $(seq 1 30); do
+            pid="$(cat "${{ runner.temp }}/pr72-backend.pid")"
+            if ! kill -0 "$pid" 2>/dev/null; then break; fi
+            sleep 1
+          done
+          if kill -0 "$pid" 2>/dev/null; then echo "::error::Backend failed to stop"; exit 1; fi
           (cd recovery && npm ci --no-audit)
           node backend/scripts/policy-recovery-rehearsal.js
 
@@ -253,6 +304,8 @@ jobs:
               const oldBody = context.payload.pull_request.body || '';
               const marker = b => (b.match(/^ACG-ACCEPTANCE-PEER-PR:\s*(\d+)\s*$/m) || [])[1] || '';
               if (marker(oldBody) !== marker(p.body || '')) throw new Error('Companion selection changed; rerun');
+              const mt5 = b => b.includes('ACG-ACCEPTANCE-PROVIDER: mt5');
+              if (mt5(oldBody) !== mt5(p.body || '')) throw new Error('Provider selection changed; rerun');
             }
             const p = await get(process.env.PEER_REPO, process.env.PEER_SOURCE);
             const sha = process.env.PEER_SOURCE.startsWith('pulls/') ? (p.state === 'open' ? p.head.sha : p.merged ? p.merge_commit_sha : '') : p.sha;
@@ -275,5 +328,5 @@ jobs:
             if test -f "$file"; then kill "$(cat "$file")" 2>/dev/null || true; fi
           done
           docker rm -f pr72-e2e-mongo 2>/dev/null || true
-          rm -f "${{ runner.temp }}/pr72-private-fixtures.json"
+          rm -f "${{ runner.temp }}/pr72-private-fixtures.json" "${{ runner.temp }}/pr72-mt5-cursor.json"
           echo 'Disposable account database and ephemeral browser secrets cleaned up.'

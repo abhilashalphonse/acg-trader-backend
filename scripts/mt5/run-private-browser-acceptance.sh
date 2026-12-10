@@ -4,9 +4,9 @@ set -euo pipefail
 umask 077
 ROOT=/root/acg-acceptance
 B="$1"
-F=dc6e72b7b99369703207a2878b4d51822299f98b
+F="${2:?Pass the exact frontend candidate SHA}"
 IMAGE=acg-mt5-backend:cf2bca5
-[[ "$B" =~ ^[0-9a-f]{40}$ ]]
+[[ "$B" =~ ^[0-9a-f]{40}$ && "$F" =~ ^[0-9a-f]{40}$ ]]
 WORK=$(mktemp -d "$ROOT/native-browser.XXXXXX")
 NAME=acg-mt5-native-browser-$(date +%s)
 RUN="$ROOT/browser-evidence-$(date +%s)"
@@ -26,6 +26,7 @@ trap cleanup EXIT
 git -C "$ROOT/backend" diff --exit-code cf2bca5 "$B" -- src tests package.json package-lock.json scripts/mt5/acceptance.js
 git -C "$ROOT/backend" show "$B:scripts/pr72-ci-e2e-harness.js" > "$WORK/harness.js"
 git -C "$ROOT/backend" show "$B:scripts/pr72-release-readonly-inventory.js" > "$WORK/audit.js"
+git -C "$ROOT/frontend" cat-file -e "$F^{commit}"
 git -C "$ROOT/frontend" archive "$F" | tar -xf - -C "$WORK/frontend"
 test "$(docker image inspect "$IMAGE" --format '{{index .Config.Labels "org.opencontainers.image.revision"}}')" = "cf2bca59a20457c38dee37492153d1ed4849eb1c"
 docker exec -w "/work/$(basename "$WORK")/frontend" acg-pr154-runner sh -c 'npm ci --no-audit --no-fund && npm install --no-save --no-audit --no-fund playwright@1.56.1'
