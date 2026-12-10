@@ -38,9 +38,9 @@ concurrency:
 jobs:
   dual-commit-acceptance:
     runs-on: ubuntu-latest
-    environment: ${{ (inputs.provider || (contains(github.event.pull_request.body || '', 'ACG-ACCEPTANCE-PROVIDER: mt5') && 'mt5') || vars.ACG_E2E_MARKET_PROVIDER || 'twelve-data') == 'mt5' && 'mt5-release-acceptance' || 'legacy-release-acceptance' }}
+    environment: "${{ (inputs.provider || (contains(github.event.pull_request.body || '', 'ACG-ACCEPTANCE-PROVIDER: mt5') && 'mt5') || vars.ACG_E2E_MARKET_PROVIDER || 'twelve-data') == 'mt5' && 'mt5-release-acceptance' || 'legacy-release-acceptance' }}"
     env:
-      PAIRED_PROVIDER: ${{ inputs.provider || (contains(github.event.pull_request.body || '', 'ACG-ACCEPTANCE-PROVIDER: mt5') && 'mt5') || vars.ACG_E2E_MARKET_PROVIDER || 'twelve-data' }}
+      PAIRED_PROVIDER: "${{ inputs.provider || (contains(github.event.pull_request.body || '', 'ACG-ACCEPTANCE-PROVIDER: mt5') && 'mt5') || vars.ACG_E2E_MARKET_PROVIDER || 'twelve-data' }}"
     timeout-minutes: 25
     steps:
       - name: Require protected unattended acceptance credentials
