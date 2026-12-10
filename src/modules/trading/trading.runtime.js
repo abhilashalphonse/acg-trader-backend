@@ -100,7 +100,7 @@ function createTradingRuntime({ marketRuntime }) {
   const trailingStopService = new TrailingStopService({ quoteStore: marketRuntime.quoteStore, eventBus, commandQueue, idempotencyService, logger });
   const trailingStopEngine = new TrailingStopEngine({ eventBus, trailingStopService, logger });
   const stateSynchronizer = new AccountStateSynchronizer({ eventBus, valuationEngine, consumers: [pendingOrderEngine, protectionTriggerEngine, trailingStopEngine], logger });
-  const riskStreamService = new RiskStreamService();
+  const riskStreamService = new RiskStreamService({ commandQueue });
   const riskDayEngine = new RiskDayEngine({ eventBus, commandQueue, logger, externalOrdering: true });
   const challengeRiskEngine = new ChallengeRiskEngine({ eventBus, accountControlService, riskStreamService, logger });
   const reconciliationService = new ReconciliationService({ commandQueue, valuationEngine, pendingOrderEngine, protectionTriggerEngine, trailingStopEngine, logger });

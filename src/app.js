@@ -11,6 +11,7 @@ const { env } = require('./config/env');
 const { logger } = require('./infrastructure/logger/logger');
 const { createHealthRouter } = require('./modules/health/health.routes');
 const { createMarketRouter } = require('./modules/market-data/market.routes');
+const { createPublicMarketRouter } = require('./modules/market-data/public-market.routes');
 const { createInstrumentRouter } = require('./modules/instruments/instrument.routes');
 const { createInstrumentIdentityService } = require('./modules/instruments/instrument-identity.service');
 const { createTradingRouter } = require('./modules/trading/trading.routes');
@@ -181,6 +182,8 @@ function createApp({ marketRuntime, tradingRuntime, authRuntime, restrictedPilot
   }
   app.use('/v1/instruments', createInstrumentRouter({ identityService }));
   app.use('/v1/market', createMarketRouter(marketRuntime, authService));
+  // Public display access is independently approved and disabled by default.
+  app.use('/v1/public/market', rateLimit({windowMs:60_000,limit:120,standardHeaders:true,legacyHeaders:false}), createPublicMarketRouter(marketRuntime));
   app.use('/v1/internal/operations', createOperationsRouter(tradingRuntime, authService));
   app.use('/v1/internal/trading/accounts/:accountId/ledger', createAccountLedgerRouter(tradingRuntime, authService));
   app.use('/v1/internal/trading/accounts', createAccountControlRouter(tradingRuntime, authService));

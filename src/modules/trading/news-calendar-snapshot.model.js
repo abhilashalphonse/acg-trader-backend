@@ -13,9 +13,9 @@ const snapshotSchema = new Schema({
   verification: { type: Schema.Types.Mixed, default: null },
 }, { versionKey: false });
 // Snapshots are insert-only. Runtime health is derived from fetchedAt, never persisted into a snapshot.
-snapshotSchema.pre('save', function(next) { next(this.isNew ? undefined : new Error('Calendar snapshots are immutable')); });
+snapshotSchema.pre('save', function () { if (!this.isNew) throw new Error('Calendar snapshots are immutable'); });
 for (const operation of ['updateOne', 'updateMany', 'findOneAndUpdate', 'replaceOne', 'findOneAndReplace']) {
-  snapshotSchema.pre(operation, function(next) { next(new Error('Calendar snapshots are immutable')); });
+  snapshotSchema.pre(operation, function () { throw new Error('Calendar snapshots are immutable'); });
 }
 const stateSchema = new Schema({
   _id: String,

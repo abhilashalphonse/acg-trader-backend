@@ -593,7 +593,14 @@ class MarketGateway {
     if (previous === sessionOpen) return sessionOpen;
 
     this.sessionStates.set(symbol, sessionOpen);
-    if (!sessionOpen) this.candleEngine.setSymbolLive(symbol, false);
+    if (!sessionOpen) {
+      this.candleEngine.setSymbolLive(symbol, false);
+      const current = this.quoteStore.get(symbol);
+      if (current?.sessionOpen === true) {
+        const closed = this.quoteStore.set({ ...current, sessionOpen: false });
+        this.eventBus.emit('market.quote', closed);
+      }
+    }
     this.eventBus.emit('market.status', {
       scope: 'symbol',
       symbol,

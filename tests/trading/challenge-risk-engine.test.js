@@ -53,7 +53,7 @@ test('engine ingests valuation durably before evaluating and completes the exact
 
   const riskStreamService = {
     async pendingAccountIds() { return []; },
-    async ingestValuation(valuation) {
+    async ingestValuations(_accountId, [valuation]) {
       calls.push('ingest');
       queued.push({
         sequence: ++sequence,

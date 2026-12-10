@@ -9,6 +9,7 @@ const { CandleEngine } = require('./candle-engine');
 const { ClosedCandleReconciler } = require('./closed-candle-reconciler');
 const { TwelveDataAdapter } = require('./adapters/twelve-data.adapter');
 const { AccelpixAdapter } = require('./adapters/accelpix.adapter');
+const { Mt5Adapter } = require('./adapters/mt5.adapter');
 const { MultiProviderAdapter } = require('./adapters/multi-provider.adapter');
 const { MarketGateway } = require('./market-gateway');
 const { MarketHistoryService } = require('./history.service');
@@ -25,21 +26,24 @@ function createMarketRuntime() {
     ? [...ACG_INSTRUMENT_CATALOG, ...ACG_INDIA_PILOT_CATALOG]
     : ACG_INSTRUMENT_CATALOG;
   const pausedIndiaSymbols = new Set(ACG_INDIA_PILOT_CATALOG.map(item => item.symbol));
+  const mt5Only = env.market.provider === 'mt5';
   const symbols = (env.market.useCatalogUniverse
     ? catalogUniverse.filter(item => item.chartEnabled && item.status === 'ACTIVE').map(item => item.symbol)
-    : env.market.symbols).filter(symbol => env.market.indiaEnabled || !pausedIndiaSymbols.has(symbol));
-  const instrumentRegistry = new InstrumentRegistry({ symbols: symbols, defaultMaxQuoteAgeMs: env.market.defaultMaxQuoteAgeMs, logger });
+    : env.market.symbols).filter(symbol => (env.market.indiaEnabled || !pausedIndiaSymbols.has(symbol)) &&
+      (!mt5Only || env.mt5.symbolMap.has(symbol)));
+  if (env.market.enabled && mt5Only && !symbols.length) throw new Error('MT5-only market universe has no mapped catalog symbols');
+  const instrumentRegistry = new InstrumentRegistry({ symbols: symbols, defaultMaxQuoteAgeMs: env.market.defaultMaxQuoteAgeMs, mt5SymbolMap: env.mt5.symbolMap, logger });
   const quoteStore = new QuoteStore();
-  const twelveDataAdapter = new TwelveDataAdapter({ apiKey: env.twelveData.apiKey, wsUrl: env.twelveData.wsUrl, apiBase: env.twelveData.apiBase, heartbeatMs: env.twelveData.heartbeatMs, reconnectMinMs: env.twelveData.reconnectMinMs, reconnectMaxMs: env.twelveData.reconnectMaxMs, httpTimeoutMs: env.twelveData.httpTimeoutMs, subscribeBatchSize: env.twelveData.subscribeBatchSize, logger });
-  twelveDataAdapter.providerName = 'twelve-data';
-
-  const accelpixAdapter = new AccelpixAdapter({ apiKey: env.accelpix.apiKey, host: env.accelpix.host, httpTimeoutMs: env.accelpix.httpTimeoutMs, reconnectMinMs: env.accelpix.reconnectMinMs, reconnectMaxMs: env.accelpix.reconnectMaxMs, maxSymbols: env.accelpix.maxSymbols, logger });
-  accelpixAdapter.providerName = 'accelpix';
-
-  // Never open the Accelpix transport while the unlicensed India market is paused.
-  const adapter = env.market.provider === 'multi' && env.market.indiaEnabled
-    ? new MultiProviderAdapter({ adapters: { 'twelve-data': twelveDataAdapter, accelpix: accelpixAdapter }, logger })
-    : twelveDataAdapter;
+  const providers = {};
+  if (!mt5Only) {
+    providers['twelve-data'] = new TwelveDataAdapter({ ...env.twelveData, logger });
+    providers['twelve-data'].providerName = 'twelve-data';
+  }
+  if (env.market.provider === 'multi' && env.market.indiaEnabled) providers.accelpix = new AccelpixAdapter({ ...env.accelpix, logger });
+  if (env.mt5.symbolMap.size) providers.mt5 = new Mt5Adapter({ ...env.mt5 });
+  // Keep the per-provider status and recovery event path for MT5-only mode.
+  const adapter = mt5Only || Object.keys(providers).length > 1
+    ? new MultiProviderAdapter({ adapters: providers, logger }) : providers['twelve-data'];
   const candleEngine = new CandleEngine({ eventBus, timeframes: env.market.candleTimeframes, persistTimeframes: env.market.persistTimeframes, flushIntervalMs: env.market.candleFlushIntervalMs, maxSyntheticGapBars: env.market.maxSyntheticGapBars, instrumentRegistry, logger });
   const historyService = new MarketHistoryService({ adapter, instrumentRegistry, persistTimeframes: env.market.persistTimeframes, logger });
   const closedCandleReconciler = new ClosedCandleReconciler({
