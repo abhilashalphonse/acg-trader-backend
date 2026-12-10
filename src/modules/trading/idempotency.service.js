@@ -113,9 +113,14 @@ class IdempotencyService {
     }
   }
 
-  async complete(recordId, { resourceType = null, resourceId = null, response = null } = {}, { session = null } = {}) {
+  async findCommitted(recordId) {
+    return this.model.findOne({ _id: recordId, state: 'COMPLETED' })
+      .read('primary').readConcern('majority').lean();
+  }
+
+  async complete(recordId, { resourceType = null, resourceId = null, response = null } = {}, { session = null, leaseExpiresAt } = {}) {
     const query = this.model.findOneAndUpdate(
-      { _id: recordId, state: 'IN_PROGRESS' },
+      { _id: recordId, state: 'IN_PROGRESS', ...(leaseExpiresAt === undefined ? {} : { leaseExpiresAt }) },
       {
         $set: {
           state: 'COMPLETED',
@@ -133,14 +138,14 @@ class IdempotencyService {
     return query;
   }
 
-  async fail(recordId, { failureCode, response = null, retryable = undefined } = {}, { session = null } = {}) {
+  async fail(recordId, { failureCode, response = null, retryable = undefined } = {}, { session = null, leaseExpiresAt } = {}) {
     const statusCode = Number(response?.error?.statusCode);
     const resolvedRetryable = retryable === undefined
       ? (Number.isFinite(statusCode) && statusCode >= 500)
       : Boolean(retryable);
 
     const query = this.model.findOneAndUpdate(
-      { _id: recordId, state: 'IN_PROGRESS' },
+      { _id: recordId, state: 'IN_PROGRESS', ...(leaseExpiresAt === undefined ? {} : { leaseExpiresAt }) },
       {
         $set: {
           state: 'FAILED',

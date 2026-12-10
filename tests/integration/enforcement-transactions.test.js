@@ -12,6 +12,14 @@ const { Position } = require('../../src/modules/trading/position.model');
 const { Deal } = require('../../src/modules/trading/deal.model');
 const { MarketOrderService } = require('../../src/modules/trading/market-order.service');
 const { runMongoTransaction } = require('../../src/modules/trading/market-order.service');
+const { AccountCommandQueue } = require('../../src/modules/trading/account-command-queue');
+const { RiskStreamService } = require('../../src/modules/trading/risk-stream.service');
+const { ChallengeRiskEngine } = require('../../src/modules/trading/challenge-risk-engine');
+const { AccountControlService } = require('../../src/modules/trading/account-control.service');
+const { AccountRiskEvent } = require('../../src/modules/trading/account-risk-event.model');
+const { AccountLedger } = require('../../src/modules/trading/account-ledger.model');
+const { IdempotencyService } = require('../../src/modules/trading/idempotency.service');
+const { addDecimal } = require('../../src/shared/decimal/decimal');
 const { AtomicReverseService } = require('../../src/modules/trading/atomic-reverse.service');
 const { PendingOrderService } = require('../../src/modules/trading/pending-order.service');
 const { PendingOrderAmendService } = require('../../src/modules/trading/pending-order-amend.service');
@@ -461,4 +469,167 @@ test('Mongo capacity: 500 active accounts flatten through two workers before the
   assert.equal(await Order.countDocuments({ accountId: mongoose.trusted({ $in: ids }), status: mongoose.trusted({ $in: ['PENDING', 'TRIGGERED'] }) }), 0);
   assert.equal(await WeekendAccountAction.countDocuments({ accountId: mongoose.trusted({ $in: ids }), late: true }), 0);
   console.log(JSON.stringify({ localCapacity: { accounts: 500, initialPositions: 1500, initialPendingOrders: 1500, workers: 2, independentValuationCaches: true, workerConcurrency: 4, jobsPerWorkerBatch: 32, betweenBatchDelayMs: 1000, policyReaders: 1000, policyBatchMs, elapsedMs, confirmed } }));
+});
+
+
+test('P0: a real MongoDB account write conflict retries one risk event without a journal gap', { skip: !enabled }, async () => {
+  const a = await account();
+  const competingSession = await mongoose.startSession();
+  let backoffs = 0;
+  try {
+    competingSession.startTransaction();
+    await TradingAccount.updateOne({ _id: a._id }, { $inc: { policyExecutionRevision: 1 } }, { session: competingSession });
+    const service = new RiskStreamService({
+      runTransaction: work => runMongoTransaction(work, null, {
+        delay: async () => {
+          backoffs++;
+          if (competingSession.inTransaction()) await competingSession.commitTransaction();
+        },
+      }),
+    });
+    const result = await service.ingestValuation({
+      accountId: a.id, complete: true, valuationStatus: 'LIVE', financialRevision: 0,
+      equity: '100000', usedMargin: '0', sequence: 10, valuedAtMs: Date.now(),
+    });
+    assert.equal(backoffs, 1);
+    assert.equal(result.accepted, true);
+    assert.equal(await AccountRiskEvent.countDocuments({ accountId: a.id }), 1);
+    const current = await TradingAccount.findById(a.id);
+    assert.equal(current.policyExecutionRevision, 1);
+    assert.equal(current.riskSequence, 1);
+  } finally { await competingSession.endSession(); }
+});
+
+test('P0: quote bursts, opens and closes share the account queue and settle the ledger once', { skip: !enabled }, async () => {
+  const a = await account();
+  const b = await account();
+  const accounts = [a, b];
+  for (const acct of accounts) {
+    acct.riskPolicy.maxPositionsPerSymbol = 10;
+    await acct.save();
+  }
+  const eventBus = new EventEmitter();
+  const commandQueue = new AccountCommandQueue();
+  const errors = [];
+  const riskLogger = { ...logger, error(context) { errors.push(context.err); } };
+  let quote = quoteStore.get();
+  const liveQuotes = { get: () => ({ ...quote, receivedAtMs: Date.now() }) };
+  const valuationEngine = new ValuationEngine({ eventBus, quoteStore: liveQuotes, logger: riskLogger });
+  const market = new MarketOrderService({ eventBus, quoteStore: liveQuotes, commandQueue, valuationEngine, logger: riskLogger });
+  const accountControlService = new AccountControlService({ eventBus, commandQueue, marketOrderService: market, logger: riskLogger });
+  const riskStreamService = new RiskStreamService({ commandQueue });
+  const engine = new ChallengeRiskEngine({ eventBus, riskStreamService, accountControlService, logger: riskLogger, concurrency: 2 });
+  await valuationEngine.start();
+  try {
+    const positions = await Promise.all(accounts.flatMap(acct => Array.from({ length: 5 }, (_, i) =>
+      market.openMarketOrder({ accountId: acct.id, clientOrderId: 'p0-seed-' + i, symbol: 'EURUSD', side: 'BUY', volume: '1' }))));
+    await engine.start();
+    let tick = 0;
+    const publish = () => {
+      const move = (tick % 20) / 100000;
+      quote = { ...liveQuotes.get(), sequence: ++tick, bid: 1.102 + move, ask: 1.1022 + move };
+      eventBus.emit('market.tick', quote);
+    };
+    for (let i = 0; i < 180; i++) publish();
+    const timer = setInterval(publish, 2);
+    try {
+      const executions = await Promise.all([
+        ...positions.map((entry, i) => market.closeMarketPosition({
+          accountId: entry.position.accountId, positionId: entry.position.id,
+          clientOrderId: 'p0-close-' + i, volume: '0.5', expectedOpenVolume: '1',
+        })),
+        ...accounts.flatMap(acct => Array.from({ length: 5 }, (_, i) =>
+          market.openMarketOrder({ accountId: acct.id, clientOrderId: 'p0-new-' + i, symbol: 'EURUSD', side: 'BUY', volume: '0.1' }))),
+      ]);
+      assert.equal(executions.length, 20);
+      assert.ok(engine.health().pendingValuations > 0, 'trade commands must finish while risk ticks are still queued');
+    } finally { clearInterval(timer); }
+    await engine.stop();
+    assert.deepEqual(errors.map(error => error.message), []);
+
+    for (const acct of accounts) {
+      const current = await TradingAccount.findById(acct.id);
+      const journal = await AccountRiskEvent.find({ accountId: acct.id }).sort('sequence').lean();
+      const ledgers = await AccountLedger.find({ accountId: acct.id }).lean();
+      assert.ok(journal.length > 0);
+      assert.deepEqual(journal.map(event => event.sequence), journal.map((_, i) => i + 1));
+      assert.ok(journal.every(event => event.state === 'EVALUATED'));
+      assert.equal(current.lastEvaluatedRiskSequence, current.riskSequence);
+      assert.equal(current.riskSequence, journal.length);
+      assert.equal(await Deal.countDocuments({ accountId: acct.id }), 15);
+      assert.equal(ledgers.length, 5);
+      assert.equal(String(current.state.balance), ledgers.reduce((balance, entry) => addDecimal(balance, entry.amount), '100000'));
+      const partials = await Position.find({ accountId: acct.id, openVolume: '0.5' }).lean();
+      assert.equal(partials.length, 5);
+    }
+  } finally { await engine.stop(); await valuationEngine.stop(); }
+});
+
+test('P0: a brief loss-limit breach remains effective when the next market tick recovers', { skip: !enabled }, async () => {
+  const a = await account();
+  a.riskPolicy.dailyLoss.limit = '3000';
+  a.riskPolicy.breachAction = 'LOCK_ONLY';
+  await a.save();
+  const eventBus = new EventEmitter();
+  const commandQueue = new AccountCommandQueue();
+  const market = new MarketOrderService({ eventBus, quoteStore, commandQueue, logger });
+  await market.openMarketOrder({ accountId: a.id, clientOrderId: 'p0-breach-open', symbol: 'EURUSD', side: 'BUY', volume: '1' });
+  const valuationEngine = new ValuationEngine({ eventBus, quoteStore, logger });
+  const accountControlService = new AccountControlService({ eventBus, commandQueue, marketOrderService: market, logger });
+  const engine = new ChallengeRiskEngine({ eventBus, accountControlService, riskStreamService: new RiskStreamService({ commandQueue }), logger });
+  await valuationEngine.start();
+  await engine.start();
+  try {
+    eventBus.emit('market.tick', { ...quoteStore.get(), sequence: 10, bid: 1.06, ask: 1.0602 });
+    eventBus.emit('market.tick', { ...quoteStore.get(), sequence: 11 });
+    await engine.stop();
+    const locked = await TradingAccount.findById(a.id);
+    assert.equal(locked.status, 'BREACHED');
+    assert.equal(locked.tradingEnabled, false);
+    const breach = await AccountRiskEvent.findOne({ accountId: a.id, state: 'BREACHED' }).lean();
+    assert.equal(breach.result.reason, 'DAILY_LOSS_LIMIT_REACHED');
+    assert.equal(breach.result.evidence.equity, '95880');
+    assert.equal(await AccountRiskEvent.countDocuments({ accountId: a.id, state: 'IGNORED' }), 1);
+    await assert.rejects(market.openMarketOrder({
+      accountId: a.id, clientOrderId: 'p0-after-breach', symbol: 'EURUSD', side: 'BUY', volume: '0.1',
+    }), error => error.statusCode === 409 || error.statusCode === 403);
+  } finally { await engine.stop(); await valuationEngine.stop(); }
+});
+
+test('P0: a lost close response replays once and an expired attempt cannot close a changed volume', { skip: !enabled }, async () => {
+  const a = await account();
+  let time = Date.now();
+  const idempotencyService = new IdempotencyService({ now: () => new Date(time), leaseMs: 2000 });
+  const options = { eventBus: new EventEmitter(), quoteStore, logger, idempotencyService };
+  const normal = new MarketOrderService(options);
+  const position = (await normal.openMarketOrder({
+    accountId: a.id, clientOrderId: 'p0-recovery-open', symbol: 'EURUSD', side: 'BUY', volume: '1',
+  })).position;
+  const uncertain = new Error('test lost commit response');
+  uncertain.hasErrorLabel = label => label === 'UnknownTransactionCommitResult';
+  const afterCommit = new MarketOrderService({
+    ...options, runTransaction: async (work, timing) => { await runMongoTransaction(work, timing); throw uncertain; },
+  });
+  const close = { accountId: a.id, positionId: position.id, clientOrderId: 'p0-recovery-close', volume: '0.4', expectedOpenVolume: '1' };
+  const reconciled = await afterCommit.closeMarketPosition(close, { customerRequest: true });
+  assert.equal(reconciled.idempotentReplay, true);
+  assert.equal(reconciled.currentPosition.openVolume, '0.6');
+  assert.equal((await normal.closeMarketPosition(close, { customerRequest: true })).order.id, reconciled.order.id);
+  assert.equal(String((await Position.findById(position.id)).openVolume), '0.6');
+  assert.equal(await Deal.countDocuments({ accountId: a.id }), 2);
+  assert.equal(await AccountLedger.countDocuments({ accountId: a.id }), 1);
+
+  const beforeCommit = new MarketOrderService({ ...options, runTransaction: async () => { throw uncertain; } });
+  const interrupted = { ...close, clientOrderId: 'p0-recovery-unresolved', expectedOpenVolume: '0.6', volume: '0.2' };
+  await assert.rejects(beforeCommit.closeMarketPosition(interrupted), { code: 'CLOSE_OUTCOME_PENDING' });
+  await assert.rejects(normal.closeMarketPosition(interrupted), { code: 'COMMAND_IN_PROGRESS' });
+  await normal.closeMarketPosition({ ...interrupted, clientOrderId: 'p0-recovery-other' });
+  const replay = await normal.closeMarketPosition(close, { customerRequest: true });
+  assert.equal(replay.position.openVolume, '0.6');
+  assert.equal(replay.currentPosition.openVolume, '0.4');
+  time += 2001;
+  await assert.rejects(normal.closeMarketPosition(interrupted), { code: 'POSITION_VOLUME_CHANGED' });
+  assert.equal(String((await Position.findById(position.id)).openVolume), '0.4');
+  assert.equal(await Deal.countDocuments({ accountId: a.id }), 3);
+  assert.equal(await AccountLedger.countDocuments({ accountId: a.id }), 2);
 });
