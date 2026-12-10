@@ -10,10 +10,10 @@ on:
         type: string
         default: ''
       provider:
-        description: 'Acceptance provider (mt5 or twelve-data)'
+        description: 'Acceptance provider (private MT5, hosted MT5 or Twelve Data)'
         type: choice
-        options: [mt5, twelve-data]
-        default: mt5
+        options: [mt5-private, mt5, twelve-data]
+        default: mt5-private
   workflow_call:
     inputs:
       peer_pr:
@@ -38,23 +38,26 @@ concurrency:
 jobs:
   dual-commit-acceptance:
     runs-on: ubuntu-latest
-    environment: "${{ (inputs.provider || (contains(github.event.pull_request.body || '', 'ACG-ACCEPTANCE-PROVIDER: mt5') && 'mt5') || vars.ACG_E2E_MARKET_PROVIDER || 'twelve-data') == 'mt5' && 'mt5-release-acceptance' || 'legacy-release-acceptance' }}"
+    environment: "${{ (inputs.provider || (contains(github.event.pull_request.body || '', 'ACG-ACCEPTANCE-PROVIDER: mt5-private') && 'mt5-private') || (contains(github.event.pull_request.body || '', 'ACG-ACCEPTANCE-PROVIDER: mt5') && 'mt5') || vars.ACG_E2E_MARKET_PROVIDER || 'twelve-data') == 'twelve-data' && 'legacy-release-acceptance' || 'mt5-release-acceptance' }}"
     env:
-      PAIRED_PROVIDER: "${{ inputs.provider || (contains(github.event.pull_request.body || '', 'ACG-ACCEPTANCE-PROVIDER: mt5') && 'mt5') || vars.ACG_E2E_MARKET_PROVIDER || 'twelve-data' }}"
+      PAIRED_PROVIDER: "${{ inputs.provider || (contains(github.event.pull_request.body || '', 'ACG-ACCEPTANCE-PROVIDER: mt5-private') && 'mt5-private') || (contains(github.event.pull_request.body || '', 'ACG-ACCEPTANCE-PROVIDER: mt5') && 'mt5') || vars.ACG_E2E_MARKET_PROVIDER || 'twelve-data' }}"
     timeout-minutes: 25
     steps:
       - name: Require protected unattended acceptance credentials
         env:
           REPO_TOKEN: ${{ secrets.ACG_E2E_REPO_READ_TOKEN }}
           PROVIDER_KEY: ${{ env.PAIRED_PROVIDER == 'twelve-data' && secrets.ACG_E2E_TWELVE_DATA_API_KEY || '' }}
+          VERIFY_KEY: ${{ env.PAIRED_PROVIDER == 'mt5-private' && secrets.ACG_E2E_MT5_ACCEPTANCE_VERIFY_KEY || '' }}
           MT5_LIVE: ${{ env.PAIRED_PROVIDER == 'mt5' && secrets.ACG_E2E_MT5_BRIDGE_URL || '' }}
           MT5_HISTORY: ${{ env.PAIRED_PROVIDER == 'mt5' && secrets.ACG_E2E_MT5_HISTORY_URL || '' }}
           MT5_TOKEN: ${{ env.PAIRED_PROVIDER == 'mt5' && secrets.ACG_E2E_MT5_BRIDGE_TOKEN || '' }}
           MT5_MAP: ${{ env.PAIRED_PROVIDER == 'mt5' && secrets.ACG_E2E_MT5_SYMBOL_MAP || '' }}
         run: |
-          case "$PAIRED_PROVIDER" in mt5|twelve-data) ;; *) echo "::error::Unsupported acceptance provider"; exit 1;; esac
+          case "$PAIRED_PROVIDER" in mt5-private|mt5|twelve-data) ;; *) echo "::error::Unsupported acceptance provider"; exit 1;; esac
           test -n "$REPO_TOKEN" || { echo "::error::Missing protected cross-repository read token"; exit 1; }
-          if [ "$PAIRED_PROVIDER" = mt5 ]; then
+          if [ "$PAIRED_PROVIDER" = mt5-private ]; then
+            test -n "$VERIFY_KEY" || { echo "::error::BLOCKED: Configure the trusted OVH acceptance verification public key"; exit 1; }
+          elif [ "$PAIRED_PROVIDER" = mt5 ]; then
             test -n "$MT5_LIVE" && test -n "$MT5_HISTORY" && test -n "$MT5_TOKEN" && test -n "$MT5_MAP" || { echo "::error::BLOCKED: Configure dedicated read-only MT5 acceptance feed in protected environment"; exit 1; }
             case "$MT5_LIVE" in https://*) ;; *) exit 1;; esac
             case "$MT5_HISTORY" in https://*) ;; *) exit 1;; esac
@@ -98,6 +101,14 @@ jobs:
               else throw new Error('Companion PR closed without merging');
             }
             for (const sha of [ownSha, peerSha]) if (!/^[0-9a-f]{40}$/.test(sha)) throw new Error('Invalid commit SHA');
+            if (pr) {
+              const declared = [...(pr.body || '').matchAll(/^ACG-ACCEPTANCE-PROVIDER:[ \t]*(mt5-private|mt5|twelve-data)[ \t]*$/gm)];
+              if (declared.length > 1 || (declared.length && declared[0][1] !== process.env.PAIRED_PROVIDER)) throw new Error('Provider selection mismatch');
+            }
+            if (process.env.PAIRED_PROVIDER === 'mt5-private') {
+              if (!pr || !peerNumber) throw new Error('Private acceptance requires an explicit same-repository PR pair');
+              core.setOutput('frontend_pr', own === repos[1] ? String(pr.number) : peerNumber);
+            }
             core.setOutput('backend_sha', own === repos[0] ? ownSha : peerSha);
             core.setOutput('frontend_sha', own === repos[1] ? ownSha : peerSha);
             core.setOutput('peer_repo', peer);
@@ -106,7 +117,52 @@ jobs:
             core.setOutput('own_sha', ownSha);
             core.info('Commit pair: ' + own + '@' + ownSha + ' / ' + peer + '@' + peerSha);
 
+      - name: Verify signed private OVH MT5 acceptance for exact candidate pair
+        if: env.PAIRED_PROVIDER == 'mt5-private'
+        uses: actions/github-script@v7
+        env:
+          ACCEPTANCE_VERIFY_KEY: ${{ secrets.ACG_E2E_MT5_ACCEPTANCE_VERIFY_KEY }}
+          BACKEND_SHA: ${{ steps.commits.outputs.backend_sha }}
+          FRONTEND_SHA: ${{ steps.commits.outputs.frontend_sha }}
+          FRONTEND_PR: ${{ steps.commits.outputs.frontend_pr }}
+        with:
+          github-token: ${{ secrets.ACG_E2E_REPO_READ_TOKEN }}
+          script: |
+            const crypto = require('node:crypto');
+            const fs = require('node:fs');
+            const path = require('node:path');
+            const key = crypto.createPublicKey(process.env.ACCEPTANCE_VERIFY_KEY);
+            if (key.asymmetricKeyType !== 'ed25519') throw new Error('Expected trusted Ed25519 verification key');
+            const issue = Number(process.env.FRONTEND_PR);
+            if (!Number.isSafeInteger(issue) || issue <= 0) throw new Error('Missing frontend PR');
+            const required = ["native login via actual application form","browser session refresh after reload","federated ticket exchanged by application bootstrap","account switching through V4 account dropdown","real provider quote freshness for BTCUSD and EURUSD","V4 desktop execution available by default without audit query flag","V4 chart-plan review explicitly confirmed before submission","V4 ticket Buy button executes through authenticated backend","authenticated provider-price market order and initial margin","live-position stop loss edit","authenticated pending creation and cancellation","partial close and full close at provider-derived executable prices","cross-currency EUR account trade with live EURUSD conversion","frontend hides unverified cross-currency equity on controlled feed outage","isolated FX delivery interruption blocks exposure","frontend restores verified equity only after provider recovery","real FX quote recovery restores trading","authenticated live valuation after all positions closed","all executed commands have exactly one persisted order and deal","browser runtime without uncaught errors"];
+            const comments = await github.paginate(github.rest.issues.listComments, {owner:'abhilashalphonse', repo:'acg-trader-frontend', issue_number:issue, per_page:100});
+            let approved;
+            for (const comment of comments.reverse()) {
+              const m = (comment.body || '').trim().match(/^ACG-MT5-PRIVATE-EVIDENCE-V1\r?\n([A-Za-z0-9+/=]{1,24000})\r?\n([A-Za-z0-9+/=]{1,128})$/);
+              if (!m) continue;
+              const payload = Buffer.from(m[1], 'base64');
+              const signature = Buffer.from(m[2], 'base64');
+              if (signature.length !== 64 || !crypto.verify(null, payload, key, signature)) continue;
+              let e;
+              try { e=JSON.parse(payload.toString('utf8')); } catch { continue; }
+              const age=Date.now()/1000-e.issuedAt;
+              if (e.version!==1 || e.provider!=='mt5' || e.outcome!=='PASS' || e.providerLive!==true ||
+                  e.blockedReason!==null || e.financialInventoryPassed!==true || e.recoveryRehearsalPassed!==true ||
+                  e.backendSha!==process.env.BACKEND_SHA || e.frontendSha!==process.env.FRONTEND_SHA ||
+                  e.recoverySha!=='30254b958b26dccbf0ce8efb0838869b21fcb3ca' ||
+                  e.runtimeImageSha!=='cf2bca59a20457c38dee37492153d1ed4849eb1c' ||
+                  !Number.isInteger(e.issuedAt) || age < -300 || age > 86400 ||
+                  !Array.isArray(e.checks) || !required.every(x=>e.checks.includes(x))) continue;
+              approved={outcome:'PASS',provider:'mt5',providerLive:true,backendSha:e.backendSha,frontendSha:e.frontendSha,checks:required,financialInventoryPassed:true,recoveryRehearsalPassed:true,issuedAt:e.issuedAt,evidenceCommentId:comment.id};
+              break;
+            }
+            if (!approved) throw new Error('BLOCKED: no fresh trusted signed OVH evidence for the exact pair; do not merge');
+            fs.writeFileSync(path.join(process.env.RUNNER_TEMP,'pr72-e2e-result.json'),JSON.stringify(approved,null,2),{mode:0o600});
+            core.info('Verified private MT5 browser, financial and recovery acceptance for both exact SHAs');
+
       - name: Checkout exact backend commit
+        if: env.PAIRED_PROVIDER != 'mt5-private'
         uses: actions/checkout@v4
         with:
           repository: abhilashalphonse/acg-trader-backend
@@ -116,6 +172,7 @@ jobs:
           persist-credentials: false
 
       - name: Checkout exact frontend commit
+        if: env.PAIRED_PROVIDER != 'mt5-private'
         uses: actions/checkout@v4
         with:
           repository: abhilashalphonse/acg-trader-frontend
@@ -125,22 +182,26 @@ jobs:
           persist-credentials: false
 
       - name: Validate checked-out commits
+        if: env.PAIRED_PROVIDER != 'mt5-private'
         shell: bash
         run: |
           test "$(git -C backend rev-parse HEAD)" = "${{ steps.commits.outputs.backend_sha }}"
           test "$(git -C frontend rev-parse HEAD)" = "${{ steps.commits.outputs.frontend_sha }}"
 
       - uses: actions/setup-node@v4
+        if: env.PAIRED_PROVIDER != 'mt5-private'
         with:
           node-version: '22'
 
       - name: Install exact dependency locks and system Chrome browser controller
+        if: env.PAIRED_PROVIDER != 'mt5-private'
         run: |
           (cd backend && npm ci --no-audit)
           (cd frontend && npm ci --no-audit && npm install --no-save --no-audit --no-fund playwright@1.56.1)
           command -v google-chrome || command -v google-chrome-stable
 
       - name: Provision disposable MongoDB replica-set container
+        if: env.PAIRED_PROVIDER != 'mt5-private'
         run: |
           docker run -d --rm --name pr72-e2e-mongo \
             -p 127.0.0.1:27017:27017 mongo:7 \
@@ -152,6 +213,7 @@ jobs:
           docker exec pr72-e2e-mongo mongosh --quiet --eval 'db.adminCommand({ping:1}).ok' | grep -qx 1
 
       - name: Boot real backend + provider gateway on the isolated replica set
+        if: env.PAIRED_PROVIDER != 'mt5-private'
         env:
           CI: 'true'
           PR72_E2E_DISPOSABLE: '1'
@@ -199,6 +261,7 @@ jobs:
           exit 1
 
       - name: Boot exact frontend commit with real API and WebSocket endpoints
+        if: env.PAIRED_PROVIDER != 'mt5-private'
         env:
           VITE_ACG_TRADER_API_BASE: http://127.0.0.1:4000
           VITE_ACG_TRADER_WS_URL: ws://127.0.0.1:4000/v1/ws
@@ -211,6 +274,7 @@ jobs:
             http://127.0.0.1:5174/ >/dev/null
 
       - name: Exercise fresh native + federated Playwright sessions and actual provider prices
+        if: env.PAIRED_PROVIDER != 'mt5-private'
         env:
           CI: 'true'
           PR72_E2E_DISPOSABLE: '1'
@@ -222,6 +286,7 @@ jobs:
         run: node frontend/tests/ui/pr72-release-browser.mjs
 
       - name: Read-only financial and rollback guard on disposable database
+        if: env.PAIRED_PROVIDER != 'mt5-private'
         env:
           CI: 'true'
           PR72_READONLY_RELEASE_AUDIT: '1'
@@ -231,6 +296,7 @@ jobs:
         run: node backend/scripts/pr72-release-readonly-inventory.js --expect-approved
 
       - name: Checkout immutable policy-preserving recovery baseline
+        if: env.PAIRED_PROVIDER != 'mt5-private'
         uses: actions/checkout@v4
         with:
           repository: abhilashalphonse/acg-trader-backend
@@ -240,6 +306,7 @@ jobs:
           persist-credentials: false
 
       - name: Rehearse candidate restart and policy-preserving recovery startup
+        if: env.PAIRED_PROVIDER != 'mt5-private'
         env:
           CI: 'true'
           PR72_E2E_DISPOSABLE: '1'
@@ -304,8 +371,8 @@ jobs:
               const oldBody = context.payload.pull_request.body || '';
               const marker = b => (b.match(/^ACG-ACCEPTANCE-PEER-PR:\s*(\d+)\s*$/m) || [])[1] || '';
               if (marker(oldBody) !== marker(p.body || '')) throw new Error('Companion selection changed; rerun');
-              const mt5 = b => b.includes('ACG-ACCEPTANCE-PROVIDER: mt5');
-              if (mt5(oldBody) !== mt5(p.body || '')) throw new Error('Provider selection changed; rerun');
+              const selected = b => (b.match(/^ACG-ACCEPTANCE-PROVIDER:[ \t]*(mt5-private|mt5|twelve-data)[ \t]*$/m)||[])[1]||'';
+              if (selected(oldBody) !== selected(p.body || '')) throw new Error('Provider selection changed; rerun');
             }
             const p = await get(process.env.PEER_REPO, process.env.PEER_SOURCE);
             const sha = process.env.PEER_SOURCE.startsWith('pulls/') ? (p.state === 'open' ? p.head.sha : p.merged ? p.merge_commit_sha : '') : p.sha;
@@ -321,7 +388,7 @@ jobs:
           retention-days: 7
 
       - name: Stop disposable servers and delete MongoDB container
-        if: always()
+        if: always() && env.PAIRED_PROVIDER != 'mt5-private'
         run: |
           for name in frontend backend; do
             file="${{ runner.temp }}/pr72-$name.pid"

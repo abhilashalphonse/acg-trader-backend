@@ -100,4 +100,32 @@ docker run --rm --name "$NAME-recovery" --network container:acg-mt5-pilot --user
  -v "$WORK/recovery:/recovery" -v "$WORK/recovery-logs:/recovery-logs" \
  -v "$WORK/rehearsal.js:/app/scripts/policy-recovery-rehearsal.js:ro" \
  --entrypoint sh "$IMAGE" -ec 'ln -s /app/node_modules /recovery/node_modules; node scripts/policy-recovery-rehearsal.js'
+# The signer key stays outside the candidate containers and is never uploaded.
+# Sign only after the actual browser, financial inventory and recovery commands all exit zero.
+if [[ -n "${ACG_MT5_ACCEPTANCE_SIGNING_KEY:-}" ]]; then
+  KEY="$ACG_MT5_ACCEPTANCE_SIGNING_KEY"
+  test -f "$KEY"
+  test "$(stat -c '%a' "$KEY")" = 600
+  python3 - "$WORK/shared/report.json" "$RUN/signed-payload.json" "$B" "$F" <<'PY'
+import json,sys,time
+d=json.load(open(sys.argv[1]))
+assert d.get("outcome")=="PASS" and d.get("providerLive") is True
+assert d.get("blockedReason") is None
+assert d.get("backendSha")==sys.argv[3] and d.get("frontendSha")==sys.argv[4]
+required=["native login via actual application form","browser session refresh after reload","federated ticket exchanged by application bootstrap","account switching through V4 account dropdown","real provider quote freshness for BTCUSD and EURUSD","V4 desktop execution available by default without audit query flag","V4 chart-plan review explicitly confirmed before submission","V4 ticket Buy button executes through authenticated backend","authenticated provider-price market order and initial margin","live-position stop loss edit","authenticated pending creation and cancellation","partial close and full close at provider-derived executable prices","cross-currency EUR account trade with live EURUSD conversion","frontend hides unverified cross-currency equity on controlled feed outage","isolated FX delivery interruption blocks exposure","frontend restores verified equity only after provider recovery","real FX quote recovery restores trading","authenticated live valuation after all positions closed","all executed commands have exactly one persisted order and deal","browser runtime without uncaught errors"]
+assert all(check in d.get("checks",[]) for check in required)
+payload={"version":1,"provider":"mt5","outcome":"PASS","providerLive":True,"blockedReason":None,
+"backendSha":sys.argv[3],"frontendSha":sys.argv[4],"issuedAt":int(time.time()),
+"checks":required,"financialInventoryPassed":True,"recoveryRehearsalPassed":True,
+"recoverySha":"30254b958b26dccbf0ce8efb0838869b21fcb3ca","runtimeImageSha":"cf2bca59a20457c38dee37492153d1ed4849eb1c"}
+with open(sys.argv[2],"w") as f: json.dump(payload,f,separators=(",",":"))
+PY
+  openssl pkeyutl -sign -rawin -inkey "$KEY" -in "$RUN/signed-payload.json" -out "$RUN/signed-payload.sig"
+  {
+    printf '%s\n' ACG-MT5-PRIVATE-EVIDENCE-V1
+    base64 -w0 "$RUN/signed-payload.json"; printf '\n'
+    base64 -w0 "$RUN/signed-payload.sig"; printf '\n'
+  } > "$RUN/github-evidence.txt"
+  echo "Signed aggregate evidence: $RUN/github-evidence.txt"
+fi
 echo "NATIVE_MT5_BROWSER_ACCEPTANCE_PASSED"
