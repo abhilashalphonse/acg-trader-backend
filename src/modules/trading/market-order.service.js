@@ -1,4 +1,5 @@
 'use strict';
+const { runMongoTransaction, isUnknownCommitResult, isTransientTransactionError } = require('./mongo-transaction');
 const { policyMetadata } = require('./policy-evidence');
 
 const mongoose = require('mongoose');
@@ -12,6 +13,7 @@ const {
 const { AppError } = require('../../shared/errors/app-error');
 const {
   normalizeDecimal,
+  assertPositiveDecimal,
   addDecimal,
   subtractDecimal,
   multiplyDecimal,
@@ -184,7 +186,7 @@ class MarketOrderService {
     }
   }
 
-  async closeMarketPosition(command, { timing = null, requestId = null, tenantId = null, weekendClaim = null } = {}) {
+  async closeMarketPosition(command, { timing = null, requestId = null, tenantId = null, weekendClaim = null, customerRequest = false } = {}) {
     const normalized = normalizeCloseCommand(command);
     const scope = normalized.reason ? 'PROTECTIVE_CLOSE' : 'MARKET_CLOSE';
     setExecutionContext(timing, {
@@ -199,8 +201,10 @@ class MarketOrderService {
       'idempotency_reserve',
       () => this.#reserve(normalized.accountId, scope, normalized.clientOrderId, normalized, tenantId),
     );
-    const replay = this.#resolveReservation(reservation, normalized.accountId);
-    if (replay) return replay;
+    if (!reservation.created && reservation.record.state === 'COMPLETED') {
+      return this.#reconcileClose(normalized, reservation.record._id);
+    }
+    this.#resolveReservation(reservation, normalized.accountId);
 
     try {
       const queuedAt = timingNowMs();
@@ -232,14 +236,21 @@ class MarketOrderService {
             : null,
         });
 
-        const nowMs = Date.now();
         const transactionResult = await this.runTransaction(async session => {
+          const nowMs = Date.now();
           const account = await timeAsync(
             timing,
             'account_read',
             () => this.accountModel.findById(normalized.accountId).session(session),
           );
           if (!account) throw new AppError('Trading account was not found', { statusCode: 404, code: 'ACCOUNT_NOT_FOUND' });
+          if (customerRequest && (account.status !== 'ACTIVE' || account.tradingEnabled !== true)) {
+            throw new AppError('This trading account is read-only', {
+              statusCode: 409,
+              code: 'ACCOUNT_READ_ONLY',
+              details: { status: account.status || null, tradingEnabled: account.tradingEnabled === true },
+            });
+          }
           if (weekendClaim) await this.weekendActionService.fenceExecution(weekendClaim, account, session);
 
           await this.valuationEngine?.ensureAccountRevision?.(account, { session });
@@ -253,6 +264,18 @@ class MarketOrderService {
             () => this.positionModel.findById(normalized.positionId).session(session),
           );
           if (!position) throw new AppError('Position was not found', { statusCode: 404, code: 'POSITION_NOT_FOUND' });
+          if (String(position.accountId) !== String(account._id)) {
+            throw new AppError('Position does not belong to this trading account', {
+              statusCode: 403, code: 'POSITION_ACCOUNT_MISMATCH',
+            });
+          }
+          if (normalized.expectedOpenVolume != null && compareDecimal(position.openVolume, normalized.expectedOpenVolume) !== 0) {
+            throw new AppError('The position volume changed. Review the current position before closing it.', {
+              statusCode: 409,
+              code: 'POSITION_VOLUME_CHANGED',
+              details: { openVolume: String(position.openVolume), status: position.status },
+            });
+          }
 
           const instrument = await timeAsync(
             timing,
@@ -307,9 +330,39 @@ class MarketOrderService {
       });
       return this.#decorateResponse(result.response, normalized.accountId, false);
     } catch (error) {
-      await timeAsync(timing, 'failure_record', () => this.#recordFailure(reservation.record._id, error));
-      throw translateTransactionError(error);
+      if (isUnknownCommitResult(error)) {
+        return this.#reconcileClose(normalized, reservation.record._id);
+      }
+      const failure = isTransientTransactionError(error)
+        ? new AppError('Position close encountered a temporary database conflict. Retry with the same client order ID.', {
+          statusCode: 503, code: 'CLOSE_TRANSACTION_CONFLICT', expose: true,
+        })
+        : error;
+      await timeAsync(timing, 'failure_record', () => this.#recordFailure(reservation.record._id, failure, reservation.record.leaseExpiresAt));
+      throw translateTransactionError(failure);
     }
+  }
+
+  async #reconcileClose(command, recordId) {
+    try {
+      // The order result and position mutation commit together. An absent
+      // receipt can still mean the commit is in flight, so leave the lease intact.
+      const receipt = await this.idempotencyService.findCommitted(recordId);
+      if (receipt) {
+        const position = await this.positionModel.findOne({ _id: command.positionId, accountId: command.accountId })
+          .read('primary').readConcern('majority').lean();
+        const currentPosition = position ? serializePosition(position) : null;
+        return this.#decorateResponse({ ...receipt.response, currentPosition }, command.accountId, true);
+      }
+    } catch (error) {
+      this.logger?.warn({ err: error, accountId: command.accountId, clientOrderId: command.clientOrderId },
+        'Could not reconcile position close');
+    }
+    throw new AppError('Position close is awaiting confirmation. Retry with the same client order ID.', {
+      statusCode: 503,
+      code: 'CLOSE_OUTCOME_PENDING',
+      expose: true,
+    });
   }
 
   async ensureExecutableQuote(symbol, { reason = 'execution-preflight' } = {}) {
@@ -540,7 +593,7 @@ class MarketOrderService {
     await timeAsync(
       timing,
       'idempotency_complete',
-      () => this.#completeReservation(reservation.record._id, order.orderId, response, session),
+      () => this.#completeReservation(reservation.record._id, order.orderId, response, session, reservation.record.leaseExpiresAt),
     );
     return { response, events: closeEvents(response, plan.fullClose) };
   }
@@ -576,16 +629,16 @@ class MarketOrderService {
     };
   }
 
-  async #completeReservation(recordId, resourceId, response, session) {
+  async #completeReservation(recordId, resourceId, response, session, leaseExpiresAt) {
     const completed = await this.idempotencyService.complete(
       recordId,
       { resourceType: 'ORDER', resourceId, response },
-      { session },
+      { session, leaseExpiresAt },
     );
     if (!completed) throw new AppError('Idempotency record could not be completed', { statusCode: 409, code: 'IDEMPOTENCY_STATE_CONFLICT' });
   }
 
-  async #recordFailure(recordId, error) {
+  async #recordFailure(recordId, error, leaseExpiresAt) {
     try {
       const translated = translateTransactionError(error);
       await this.idempotencyService.fail(recordId, {
@@ -598,7 +651,7 @@ class MarketOrderService {
             details: translated.details,
           },
         },
-      });
+      }, { leaseExpiresAt });
     } catch (failureError) {
       this.logger?.error({ err: failureError, originalError: error }, 'Failed to record idempotent trading command failure');
     }
@@ -814,10 +867,21 @@ function normalizeOpenCommand(command) {
 }
 
 function normalizeCloseCommand(command) {
+  let expectedOpenVolume;
+  if (command?.expectedOpenVolume != null) {
+    try {
+      expectedOpenVolume = assertPositiveDecimal(command.expectedOpenVolume, 'expectedOpenVolume');
+    } catch {
+      throw new AppError('Expected open volume must be a positive decimal', {
+        statusCode: 400, code: 'INVALID_EXPECTED_OPEN_VOLUME',
+      });
+    }
+  }
   return {
     accountId: String(command?.accountId || '').trim(),
     clientOrderId: String(command?.clientOrderId || '').trim(),
     positionId: String(command?.positionId || '').trim(),
+    ...(expectedOpenVolume === undefined ? {} : { expectedOpenVolume }),
     volume: nullableString(command?.volume),
     requestedPrice: nullableString(command?.requestedPrice),
     source: normalizeSource(command?.source),
@@ -921,37 +985,6 @@ async function loadOpenExposure(positionModel, accountId, session = null, {
     currentOpenRisk,
     unmeasuredRiskPositions,
   };
-}
-
-async function runMongoTransaction(work, timing = null, { startSession = () => mongoose.startSession() } = {}) {
-  const session = await timeAsync(timing, 'mongo_session_start', () => startSession());
-  let result;
-  let transactionWorkMs = 0;
-  let transactionAttempts = 0;
-  const transactionStartedAt = timingNowMs();
-
-  try {
-    await session.withTransaction(async () => {
-      transactionAttempts += 1;
-      const workStartedAt = timingNowMs();
-      try {
-        result = await work(session);
-      } finally {
-        transactionWorkMs += timingNowMs() - workStartedAt;
-      }
-    }, {
-      readConcern: { level: 'snapshot' },
-      writeConcern: { w: 'majority' },
-    });
-    return result;
-  } finally {
-    const transactionTotalMs = timingNowMs() - transactionStartedAt;
-    setDuration(timing, 'transaction_work', transactionWorkMs);
-    setDuration(timing, 'transaction_total', transactionTotalMs);
-    setDuration(timing, 'transaction_commit_overhead', Math.max(0, transactionTotalMs - transactionWorkMs));
-    setExecutionContext(timing, { transactionAttempts });
-    await timeAsync(timing, 'mongo_session_end', () => session.endSession());
-  }
 }
 
 function translateTransactionError(error) {

@@ -25,7 +25,7 @@ const riskBudgetInput = z.union([z.string().min(1), z.number().finite(), z.null(
 const openSchema = z.object({ accountId: objectId, clientOrderId: z.string().trim().min(1).max(128), symbol: z.string().trim().min(1).max(32), side: z.enum(['BUY', 'SELL']), volume: decimalInput, stopLoss: optionalDecimal, takeProfit: optionalDecimal, requestedPrice: optionalDecimal, riskBudget: riskBudgetInput, source }).strict();
 const pendingSchema = z.object({ accountId: objectId, clientOrderId: z.string().trim().min(1).max(128), symbol: z.string().trim().min(1).max(32), side: z.enum(['BUY', 'SELL']), type: z.enum(['LIMIT', 'STOP', 'STOP_LIMIT']), volume: decimalInput, limitPrice: optionalDecimal, stopPrice: optionalDecimal, stopLoss: optionalDecimal, takeProfit: optionalDecimal, timeInForce: z.enum(['GTC', 'TODAY', 'SPECIFIED']).optional().default('GTC'), expiresAt: z.union([z.string().datetime({ offset: true }), z.null()]).optional().default(null), riskBudget: riskBudgetInput, source }).strict();
 const amendPendingSchema = z.object({ accountId: objectId, clientRequestId: z.string().trim().min(1).max(128), volume: patchDecimal, limitPrice: patchDecimal, stopPrice: patchDecimal, stopLoss: patchDecimal, takeProfit: patchDecimal, riskBudget: patchDecimal, timeInForce: z.enum(['GTC', 'TODAY', 'SPECIFIED']).optional(), expiresAt: z.union([z.string().datetime({ offset: true }), z.null()]).optional() }).strict().superRefine((value, ctx) => { if (!['volume','limitPrice','stopPrice','stopLoss','takeProfit','riskBudget','timeInForce','expiresAt'].some(key => value[key] !== undefined)) ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['volume'], message: 'At least one pending-order field must be supplied' }); });
-const closeSchema = z.object({ accountId: objectId, clientOrderId: z.string().trim().min(1).max(128), volume: optionalDecimal, requestedPrice: optionalDecimal, source }).strict();
+const closeSchema = z.object({ accountId: objectId, clientOrderId: z.string().trim().min(1).max(128), volume: optionalDecimal, expectedOpenVolume: decimalInput.optional(), requestedPrice: optionalDecimal, source }).strict();
 const cancelPendingSchema = z.object({ accountId: objectId, clientRequestId: z.string().trim().min(1).max(128) }).strict();
 const protectionSchema = z.object({ accountId: objectId, clientRequestId: z.string().trim().min(1).max(128), stopLoss: patchDecimal, takeProfit: patchDecimal, source }).strict().superRefine((value, ctx) => { if (value.stopLoss === undefined && value.takeProfit === undefined) ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['stopLoss'], message: 'At least one of stopLoss or takeProfit must be supplied' }); });
 const breakEvenSchema = z.object({ accountId: objectId, clientRequestId: z.string().trim().min(1).max(128), source }).strict();
@@ -99,20 +99,20 @@ function createTradingRouter(runtime, authService) {
   router.post('/positions/:positionId/break-even', positionCommand(positionProtectionCommand(runtime, 'moveStopToBreakEven'), breakEvenSchema));
   router.patch('/positions/:positionId/trailing', positionCommand(async command => runtime.trailingStopService.configure(command), trailingSchema));
   router.post('/positions/:positionId/close', positionCommand(
-    async (command, context) => runtime.marketOrderService.closeMarketPosition(command, context),
+    async (command, context) => runtime.marketOrderService.closeMarketPosition(command, { ...context, customerRequest: true }),
     closeSchema,
-    true,
+    { createdResponse: true, checkAccountInExecutor: true },
   ));
 
   function historyHandlerFactory(method) { return async (req, res) => { const accountId = parseObjectId(req.params.accountId); requireAccountGrant(req.traderPrincipal, accountId); res.json(await runtime.tradingHistoryService[method](accountId, { ...parse(historyQuerySchema, req.query || {}), tenantId: req.traderPrincipal.tenantId })); }; }
-  function positionCommand(executor, schema, createdResponse = false) {
+  function positionCommand(executor, schema, { createdResponse = false, checkAccountInExecutor = false } = {}) {
     return async (req, res) => {
       const positionId = parseObjectId(req.params.positionId);
       const command = parse(schema, req.body);
       const accountId = await timeAsync(req.executionTiming, 'resource_auth_read', () => positionAccountId(positionId, req.traderPrincipal.tenantId));
       assertResourceAccount(accountId, command.accountId, 'POSITION_ACCOUNT_MISMATCH');
       requireAccountGrant(req.traderPrincipal, accountId);
-      await assertCustomerTradingWritable(accountId);
+      if (!checkAccountInExecutor) await assertCustomerTradingWritable(accountId);
       setExecutionContext(req.executionTiming, {
         accountId,
         positionId,

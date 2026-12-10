@@ -1,12 +1,12 @@
 'use strict';
 
 const crypto = require('crypto');
-const mongoose = require('mongoose');
 const { AppError } = require('../../shared/errors/app-error');
 const { normalizeDecimal } = require('../../shared/decimal/decimal');
 const { TradingAccount } = require('../accounts/trading-account.model');
 const { AccountRiskEvent } = require('./account-risk-event.model');
-const { runMongoTransaction } = require('./market-order.service');
+const { runMongoTransaction } = require('./mongo-transaction');
+const { AccountCommandQueue } = require('./account-command-queue');
 const { dayKeyInTimezone } = require('./risk-day-engine');
 
 class RiskStreamService {
@@ -14,100 +14,116 @@ class RiskStreamService {
     accountModel = TradingAccount,
     eventModel = AccountRiskEvent,
     runTransaction = runMongoTransaction,
+    commandQueue = new AccountCommandQueue(),
     now = () => new Date(),
   } = {}) {
     this.accountModel = accountModel;
     this.eventModel = eventModel;
     this.runTransaction = runTransaction;
+    this.commandQueue = commandQueue;
     this.now = now;
   }
 
   async ingestValuation(valuation) {
-    if (!valuation || valuation.complete !== true || String(valuation.valuationStatus || '').toUpperCase() !== 'LIVE') {
-      return { accepted: false, ignored: true };
-    }
-    const accountId = String(valuation.accountId || valuation.id || '').trim();
-    if (!accountId) return { accepted: false, ignored: true };
+    const [result] = await this.ingestValuations(valuationAccountId(valuation), [valuation]);
+    return result || { accepted: false, ignored: true };
+  }
 
-    return this.runTransaction(async session => {
+  async ingestValuations(accountId, valuations) {
+    if (!accountId) return [];
+    const eligible = valuations.filter(valuation => valuationAccountId(valuation) === accountId);
+    if (!eligible.length) return [];
+
+    return this.#runForAccount(accountId, async session => {
       const account = await this.accountModel.findById(accountId).session(session);
-      if (!account) return { accepted: false, ignored: true };
-
-      const currentRevision = Number(account.financialRevision || 0);
-      const valuationRevision = Number(valuation.financialRevision);
-      if (!Number.isInteger(valuationRevision) || valuationRevision !== currentRevision) {
-        return {
-          accepted: false,
-          stale: true,
-          code: 'STALE_VALUATION_REVISION',
-          accountId,
-          valuationRevision: Number.isFinite(valuationRevision) ? valuationRevision : null,
-          currentRevision,
-        };
+      if (!account) return [];
+      const results = [];
+      const before = Number(account.riskSequence || 0);
+      const previousDay = account.riskDayKey;
+      for (const valuation of eligible) {
+        results.push(await this.#ingestWithinTransaction(accountId, account, valuation, session));
       }
-
-      const timezone = String(account.riskTimezone || 'UTC');
-      const currentDay = dayKeyInTimezone(this.now(), timezone);
-      const created = [];
-
-      if (String(account.riskDayKey || '') !== currentDay) {
-        const rollover = await this.#appendWithinTransaction({
-          account,
-          session,
-          type: 'RISK_DAY_ROLLOVER',
-          eventKey: `RISK_DAY_ROLLOVER:${currentDay}`,
-          financialRevision: currentRevision,
-          policyVersion: policyVersionOf(account),
-          riskDayKey: currentDay,
-          riskTimezone: timezone,
-          valuedAtMs: finiteNumber(valuation.valuedAtMs),
-          sourceSequence: finiteNumber(valuation.sequence),
-          context: {
-            previousRiskDayKey: account.riskDayKey || null,
-            nextRiskDayKey: currentDay,
-            previousDailyStartEquity: scalar(account.state?.dailyStartEquity),
-            nextDailyStartEquity: normalizeDecimal(valuation.equity),
-            sourceFinancialRevision: currentRevision,
-          },
-        });
-        if (rollover.created) created.push(rollover.event);
-        account.riskDayKey = currentDay;
-        account.state.dailyStartEquity = normalizeDecimal(valuation.equity);
-        account.state.realizedPnlToday = '0';
+      if (Number(account.riskSequence || 0) !== before || account.riskDayKey !== previousDay) {
+        await account.save({ session });
       }
+      return results;
+    });
+  }
 
-      const key = valuationEventKey(valuation, currentRevision, currentDay);
-      const appended = await this.#appendWithinTransaction({
+  async #ingestWithinTransaction(accountId, account, valuation, session) {
+    const currentRevision = Number(account.financialRevision || 0);
+    const valuationRevision = Number(valuation.financialRevision);
+    if (!Number.isInteger(valuationRevision) || valuationRevision !== currentRevision) {
+      return {
+        accepted: false,
+        stale: true,
+        code: 'STALE_VALUATION_REVISION',
+        accountId,
+        valuationRevision: Number.isFinite(valuationRevision) ? valuationRevision : null,
+        currentRevision,
+      };
+    }
+
+    const timezone = String(account.riskTimezone || 'UTC');
+    const currentDay = dayKeyInTimezone(this.now(), timezone);
+    const created = [];
+
+    if (String(account.riskDayKey || '') !== currentDay) {
+      const rollover = await this.#appendWithinTransaction({
         account,
         session,
-        type: 'VALUATION',
-        eventKey: key,
+        type: 'RISK_DAY_ROLLOVER',
+        eventKey: `RISK_DAY_ROLLOVER:${currentDay}`,
         financialRevision: currentRevision,
         policyVersion: policyVersionOf(account),
         riskDayKey: currentDay,
         riskTimezone: timezone,
         valuedAtMs: finiteNumber(valuation.valuedAtMs),
         sourceSequence: finiteNumber(valuation.sequence),
-        context: valuationContext(account, valuation, currentRevision, currentDay, timezone),
+        context: {
+          previousRiskDayKey: account.riskDayKey || null,
+          nextRiskDayKey: currentDay,
+          previousDailyStartEquity: scalar(account.state?.dailyStartEquity),
+          nextDailyStartEquity: normalizeDecimal(valuation.equity),
+          sourceFinancialRevision: currentRevision,
+        },
       });
+      if (rollover.created) created.push(rollover.event);
+      account.riskDayKey = currentDay;
+      account.state.dailyStartEquity = normalizeDecimal(valuation.equity);
+      account.state.realizedPnlToday = '0';
+    }
 
-      if (appended.created) created.push(appended.event);
-      await account.save({ session });
-
-      return {
-        accepted: true,
-        duplicate: !appended.created,
-        accountId,
-        created,
-        event: appended.event,
-      };
+    const key = valuationEventKey(valuation, currentRevision, currentDay);
+    const appended = await this.#appendWithinTransaction({
+      account,
+      session,
+      type: 'VALUATION',
+      eventKey: key,
+      financialRevision: currentRevision,
+      policyVersion: policyVersionOf(account),
+      riskDayKey: currentDay,
+      riskTimezone: timezone,
+      valuedAtMs: finiteNumber(valuation.valuedAtMs),
+      sourceSequence: finiteNumber(valuation.sequence),
+      context: valuationContext(account, valuation, currentRevision, currentDay, timezone),
     });
+
+    if (appended.created) created.push(appended.event);
+
+    return {
+      accepted: true,
+      duplicate: !appended.created,
+      accountId,
+      created,
+      event: appended.event,
+    };
   }
 
   async appendPolicyTransition(accountId, { migrationId, previousPolicy, newPolicy, nextPolicyVersion, effectiveAt = this.now() }) {
     const id = String(accountId || '').trim();
     if (!id) throw new TypeError('accountId is required');
-    return this.runTransaction(async session => {
+    return this.#runForAccount(id, async session => {
       const account = await this.accountModel.findById(id).session(session);
       if (!account) throw new AppError('Trading account was not found', { statusCode: 404, code: 'ACCOUNT_NOT_FOUND' });
       const eventKey = `POLICY_TRANSITION:${String(migrationId || '').trim()}`;
@@ -146,7 +162,7 @@ class RiskStreamService {
   }
 
   async complete(accountId, sequence, { state = 'EVALUATED', result = null } = {}) {
-    return this.runTransaction(async session => {
+    const completed = await this.#runForAccount(accountId, async session => {
       const account = await this.accountModel.findById(String(accountId)).session(session);
       if (!account) return null;
       const expected = Number(account.lastEvaluatedRiskSequence || 0) + 1;
@@ -167,7 +183,7 @@ class RiskStreamService {
         account.riskUnresolvedReason = 'OUT_OF_ORDER_RISK_COMPLETION';
         account.riskUnresolvedSince = account.riskUnresolvedSince || this.now();
         await account.save({ session });
-        throw new AppError('Risk event completion is out of order', {
+        return new AppError('Risk event completion is out of order', {
           statusCode: 409,
           code: 'RISK_SEQUENCE_OUT_OF_ORDER',
           details: { expectedSequence: expected, receivedSequence: Number(sequence) },
@@ -179,7 +195,7 @@ class RiskStreamService {
         account.riskUnresolvedReason = 'RISK_SEQUENCE_GAP';
         account.riskUnresolvedSince = account.riskUnresolvedSince || this.now();
         await account.save({ session });
-        throw new AppError('Risk event is missing', { statusCode: 409, code: 'RISK_SEQUENCE_GAP' });
+        return new AppError('Risk event is missing', { statusCode: 409, code: 'RISK_SEQUENCE_GAP' });
       }
       if (event.state === 'RECEIVED') {
         event.state = state;
@@ -196,18 +212,26 @@ class RiskStreamService {
       await account.save({ session });
       return event;
     });
+    if (completed instanceof AppError) throw completed;
+    return completed;
   }
 
   async markUnresolved(accountId, details = {}) {
-    const account = await this.accountModel.findById(String(accountId));
-    if (!account) return null;
-    account.riskProcessingState = 'RISK_UNRESOLVED';
-    account.riskUnresolvedReason = String(details.reason || 'RISK_UNRESOLVED');
-    account.riskUnresolvedSince = account.riskUnresolvedSince || this.now();
-    if (!(account.metadata instanceof Map)) account.metadata = new Map(Object.entries(account.metadata || {}));
-    account.metadata.set('riskUnresolvedDetails', JSON.stringify(details).slice(0, 2000));
-    await account.save();
-    return account;
+    return this.#runForAccount(accountId, async session => {
+      const account = await this.accountModel.findById(String(accountId)).session(session);
+      if (!account) return null;
+      account.riskProcessingState = 'RISK_UNRESOLVED';
+      account.riskUnresolvedReason = String(details.reason || 'RISK_UNRESOLVED');
+      account.riskUnresolvedSince = account.riskUnresolvedSince || this.now();
+      if (!(account.metadata instanceof Map)) account.metadata = new Map(Object.entries(account.metadata || {}));
+      account.metadata.set('riskUnresolvedDetails', JSON.stringify(details).slice(0, 2000));
+      await account.save({ session });
+      return account;
+    });
+  }
+
+  #runForAccount(accountId, work) {
+    return this.commandQueue.run(accountId, () => this.runTransaction(work));
   }
 
   async pendingAccountIds() {
@@ -238,6 +262,11 @@ class RiskStreamService {
     account.riskSequence = sequence;
     return { created: true, event };
   }
+}
+
+function valuationAccountId(valuation) {
+  if (valuation?.complete !== true || String(valuation.valuationStatus || '').toUpperCase() !== 'LIVE') return '';
+  return String(valuation.accountId || valuation.id || '').trim();
 }
 
 function valuationContext(account, valuation, financialRevision, riskDayKey, riskTimezone) {
@@ -291,6 +320,7 @@ function finiteNumber(value) {
 
 module.exports = {
   RiskStreamService,
+  valuationAccountId,
   valuationContext,
   valuationEventKey,
 };
