@@ -3,6 +3,7 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const { planMarketOpen, planMarketClose } = require('../../src/modules/trading/execution-planner');
+const { instantAccountFields } = require('./fixtures/instant-risk');
 
 function account(overrides = {}) {
   return {
@@ -81,6 +82,19 @@ test('risk-reducing close remains available for paused/breached accounts and exe
   assert.equal(plan.fullClose, true);
   assert.equal(plan.fillPrice, '1.099');
   assert.equal(plan.realizedPnl, '-100');
+});
+
+test('Instant blocks additional exposure above its utilisation ceiling while allowing reductions', () => {
+  const overLimit = account({
+    ...instantAccountFields('1970-01-01'),
+    state: { ...account().state, freeMargin: '4000', usedMargin: '6000', floatingPnl: '0', dailyStartEquity: '10000' },
+  });
+  const command = { account: overLimit, instrument: instrument({ assetClass: 'FOREX' }), quote, nowMs: 1100 };
+  assert.throws(
+    () => planMarketOpen({ ...command, side: 'BUY', volume: '0.1' }),
+    error => error.code === 'MAX_MARGIN_USAGE',
+  );
+  assert.equal(planMarketClose({ ...command, position, volume: '0.5' }).releasedMargin, '550');
 });
 
 

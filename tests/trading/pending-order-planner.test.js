@@ -8,6 +8,7 @@ const {
   resolveExpiry,
   nextLocalMidnightMs,
 } = require('../../src/modules/trading/pending-order-planner');
+const { instantAccountFields } = require('./fixtures/instant-risk');
 
 function account(overrides = {}) {
   return {
@@ -18,7 +19,7 @@ function account(overrides = {}) {
     leverage: 100,
     riskTimezone: 'UTC',
     riskPolicy: { allowedSymbols: [] },
-    state: { balance: '10000', equity: '10000', freeMargin: '10000', usedMargin: '0' },
+    state: { balance: '10000', equity: '10000', freeMargin: '10000', usedMargin: '0', floatingPnl: '0', dailyStartEquity: '10000' },
     ...overrides,
   };
 }
@@ -87,6 +88,27 @@ test('plans BUY LIMIT away from current ASK without reserving margin', () => {
   assert.equal(plan.timeInForce, 'GTC');
   assert.equal(plan.expiresAt, null);
   assert.equal(Object.hasOwn(plan, 'requiredMargin'), false);
+});
+
+test('Instant pending order sizing uses the same FX leverage cap as market fills', () => {
+  const command = {
+    account: account(),
+    instrument: instrument({ assetClass: 'FOREX' }),
+    quote: quote(),
+    type: 'LIMIT',
+    side: 'BUY',
+    volume: '3',
+    limitPrice: '1.099',
+    nowMs: 10_100,
+  };
+  assert.equal(planPendingOrder(command).volume, '3');
+  assert.throws(
+    () => planPendingOrder({
+      ...command,
+      account: { ...command.account, ...instantAccountFields('1970-01-01') },
+    }),
+    error => error.code === 'MAX_MARGIN_USAGE',
+  );
 });
 
 test('Funded SELL LIMIT with explicit null margin caps is accepted at 0.50% risk sizing', () => {

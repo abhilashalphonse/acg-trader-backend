@@ -13,6 +13,7 @@ const { AccountLedger } = require('../trading/account-ledger.model');
 const { AccountCommandQueue } = require('../trading/account-command-queue');
 const { runMongoTransaction, marginLevel } = require('../trading/market-order.service');
 const { serializeAccount } = require('../trading/trading.serializer');
+const { isInstantProduct } = require('../trading/instant-execution-policy');
 
 const MUTATION_TYPES = new Set(['DEPOSIT', 'WITHDRAWAL', 'ADJUSTMENT']);
 
@@ -68,6 +69,11 @@ class AccountLedgerService {
       const result = await this.runTransaction(async session => {
         const account = await this.accountModel.findOne({ _id: String(accountId), tenantId: normalized.tenantId }).session(session);
         if (!account) throw accountNotFound();
+        if (isInstantProduct(account.metadata)) {
+          throw new AppError('Instant balances require the product-specific settlement command', {
+            statusCode: 409, code: 'INSTANT_LEDGER_MUTATION_UNAVAILABLE',
+          });
+        }
         if (account.status === 'CLOSED') {
           throw new AppError('Closed trading account cannot receive balance mutations', {
             statusCode: 409,

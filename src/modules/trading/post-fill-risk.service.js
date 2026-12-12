@@ -5,6 +5,8 @@ const { AccountLifecycleEvent } = require('../accounts/account-lifecycle-event.m
 const { AccountRiskEvent } = require('./account-risk-event.model');
 const { AccountBreachCleanupJob } = require('./account-breach-cleanup-job.model');
 const { evaluateRiskContext } = require('./challenge-risk-engine');
+const { applyAccountRiskBreach } = require('./account-risk-breach');
+const { instantJournalFields, latchInstantDailyPause } = require('./instant-risk-policy');
 
 class PostFillRiskService {
   constructor({
@@ -27,8 +29,10 @@ class PostFillRiskService {
     const context = buildPostFillRiskContext(account, {
       valuationSequence: deal?.quoteSequence ?? null,
       valuedAtMs: deal?.quoteReceivedAt ? new Date(deal.quoteReceivedAt).getTime() : now.getTime(),
+      executionAt: now,
     });
     const outcome = evaluateRiskContext(context);
+    latchInstantDailyPause(account, outcome);
     const sequence = Number(account.riskSequence || 0) + 1;
     const eventKey = `EXECUTION_RESULT:${String(order?.orderId || order?._id || '')}`;
 
@@ -57,55 +61,18 @@ class PostFillRiskService {
 
     if (!outcome.breached) return { breached: false, riskEvent: event, outcome };
 
-    const fromStatus = account.status;
-    const tradingEnabledBefore = account.tradingEnabled === true;
-    const reason = outcome.reason;
-    const breachAction = String(account.riskPolicy?.breachAction || 'LIQUIDATE_AND_LOCK').toUpperCase();
-
-    account.status = 'BREACHED';
-    account.tradingEnabled = false;
-    if (!account.breachedAt) account.breachedAt = now;
-    setControlMetadata(account, reason, now);
-
-    const lifecycle = new this.lifecycleModel({
-      tenantId: account.tenantId,
-      accountId: account._id,
-      type: 'BREACHED',
-      fromStatus,
-      toStatus: 'BREACHED',
-      tradingEnabledBefore,
-      tradingEnabledAfter: false,
-      reason,
-      actorType: 'SERVICE',
-      actorRef: 'POST_FILL_RISK',
-      metadata: {
-        riskSequence: String(sequence),
-        sourceOrderId: String(order?._id || ''),
-        sourceDealId: String(deal?._id || ''),
-      },
-    });
-    await lifecycle.save({ session });
-
-    const cleanupJob = new this.cleanupJobModel({
-      tenantId: account.tenantId,
-      accountId: account._id,
-      jobKey: `post-fill-breach:${String(order?.orderId || order?._id || '')}`,
-      sourceOrderId: order._id,
-      sourceDealId: deal._id,
-      riskSequence: sequence,
-      reason,
-      breachAction,
-      evidence: outcome.evidence,
-      state: 'PENDING',
-      nextAttemptAt: now,
-    });
-    await cleanupJob.save({ session });
-
-    await this.platformEventRelay?.enqueueControl({
+    const { cleanupJob, lifecycle } = await applyAccountRiskBreach({
       account,
-      sourceEvent: 'trading.account.breached',
+      order,
+      deal,
+      outcome,
+      sequence,
+      jobKey: `post-fill-breach:${String(order?.orderId || order?._id || '')}`,
       session,
-      evidence: outcome.evidence,
+      now,
+      lifecycleModel: this.lifecycleModel,
+      cleanupJobModel: this.cleanupJobModel,
+      platformEventRelay: this.platformEventRelay,
     });
 
     return {
@@ -118,15 +85,18 @@ class PostFillRiskService {
   }
 }
 
-function buildPostFillRiskContext(account, { valuationSequence = null, valuedAtMs = Date.now() } = {}) {
+function buildPostFillRiskContext(account, { valuationSequence = null, valuedAtMs = Date.now(), executionAt = new Date() } = {}) {
   const metadata = account?.metadata instanceof Map ? Object.fromEntries(account.metadata) : (account?.metadata || {});
+  const instant = instantJournalFields(account);
+  const dailyBaselineUnavailable = Object.hasOwn(instant, 'instantRisk')
+    && (account?.state?.dailyStartEquity == null || account?.riskDayKey !== executionAt.toISOString().slice(0, 10));
   return Object.freeze({
     financialRevision: Number(account?.financialRevision || 0),
     policyVersion: metadata.riskPolicyVersion || null,
     riskDayKey: account?.riskDayKey || null,
     riskTimezone: String(account?.riskTimezone || 'UTC'),
     initialBalance: decimal(account?.state?.initialBalance, '0'),
-    dailyStartEquity: decimal(account?.state?.dailyStartEquity, account?.state?.initialBalance ?? '0'),
+    dailyStartEquity: dailyBaselineUnavailable ? null : decimal(account?.state?.dailyStartEquity, account?.state?.initialBalance ?? '0'),
     dailyLossLimit: decimal(account?.riskPolicy?.dailyLoss?.limit, '0'),
     maxLossLimit: decimal(account?.riskPolicy?.maxLoss?.limit, '0'),
     balance: decimal(account?.state?.balance, '0'),
@@ -137,13 +107,8 @@ function buildPostFillRiskContext(account, { valuationSequence = null, valuedAtM
     marginLevel: account?.state?.marginLevel == null ? null : normalizeDecimal(account.state.marginLevel),
     valuationSequence: finiteNumber(valuationSequence),
     valuedAtMs: finiteNumber(valuedAtMs),
+    ...instant,
   });
-}
-
-function setControlMetadata(account, reason, now) {
-  if (!(account.metadata instanceof Map)) account.metadata = new Map(Object.entries(account.metadata || {}));
-  account.metadata.set('lastControlReason', String(reason));
-  account.metadata.set('lastControlAt', now.toISOString());
 }
 
 function decimal(value, fallback = '0') {

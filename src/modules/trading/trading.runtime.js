@@ -30,6 +30,12 @@ const { BreachCleanupEngine } = require('./breach-cleanup-engine');
 const { MarginStopOutEngine } = require('./margin-stop-out-engine');
 const { TradingPermissionPolicyService } = require('./trading-permission-policy.service');
 const { NewsCalendarSnapshotService } = require('./news-calendar-snapshot.service');
+const { NewsCalendarPublication } = require('./news-calendar-snapshot.model');
+const { InstantNewsEvidenceReader } = require('./instant-news-evidence.reader');
+const { createInstantFinancialEvidenceReader } = require('./instant-financial-evidence');
+const { InstantSettlementCheckpointService } = require('./instant-settlement-checkpoint.service');
+const { createInstantSettlementTransport } = require('./instant-settlement-transport');
+const { createInstantPublicationCoverage, resolveStagingEventRelevance, INSTANT_RELEVANCE_VERSION } = require('./instant-news-publication');
 const { normalizeCalendarEvent } = require('./trading-permission-policy.service');
 const { WeekendHoldingEngine } = require('./weekend-holding.engine');
 const { WeekendActionService } = require('./weekend-action.service');
@@ -60,14 +66,40 @@ function createTradingRuntime({ marketRuntime }) {
     logger,
   });
   const postFillRiskService = new PostFillRiskService({ platformEventRelay });
-  const calendarSnapshots = new NewsCalendarSnapshotService({ config: env.tradingPermissions, normalizeEvent: normalizeCalendarEvent, logger });
+  const instantSettlementEnabled = env.instantStagingActivationEnabled || env.instantLiveEnabled;
+  const calendarSnapshots = new NewsCalendarSnapshotService({
+    config: env.tradingPermissions,
+    normalizeEvent: normalizeCalendarEvent,
+    publicationModel: instantSettlementEnabled ? NewsCalendarPublication : null,
+    logger,
+  });
+  const instantNewsEvidence = instantSettlementEnabled ? new InstantNewsEvidenceReader({
+    readCoverage: createInstantPublicationCoverage({ feedKey: calendarSnapshots.key, relevanceVersion: INSTANT_RELEVANCE_VERSION }),
+    resolveEventRelevance: resolveStagingEventRelevance,
+  }) : null;
+  const instantSettlement = instantNewsEvidence ? createInstantSettlementTransport({
+    checkpointService: new InstantSettlementCheckpointService({
+      readFinancialEvidence: createInstantFinancialEvidenceReader({ newsEvidence: instantNewsEvidence }),
+      publishFlatValuation(account) {
+        const { valuation } = valuationEngine.valueAccountState(account, []);
+        eventBus.emit('valuation.account.updated', valuation);
+      },
+    }),
+  }) : null;
   const policyControlService = new PolicyControlService();
   const policyMetricsService = new PolicyMetricsService({ logger });
   const tradingPermissionPolicyService = new TradingPermissionPolicyService({ logger, calendarSnapshots, controlService: policyControlService, metricsService: policyMetricsService });
   const marketOrderService = new MarketOrderService({ quoteStore: marketRuntime.quoteStore, eventBus, commandQueue, idempotencyService, valuationEngine, platformEventRelay, postFillRiskService, tradingPermissionPolicyService, quoteRecovery: marketRuntime.ensureFreshQuote, logger });
   const atomicReverseService = new AtomicReverseService({ quoteStore: marketRuntime.quoteStore, eventBus, commandQueue, idempotencyService, valuationEngine, platformEventRelay, postFillRiskService, tradingPermissionPolicyService, quoteRecovery: marketRuntime.ensureFreshQuote, logger });
   const tradingCommandService = new TradingCommandService({ marketOrderService, atomicReverseService, logger });
-  const accountControlService = new AccountControlService({ eventBus, commandQueue, marketOrderService, platformEventRelay, logger, legacyFundedTenantId: env.platformEvents.legacyTenantId });
+  const accountControlService = new AccountControlService({
+    eventBus, commandQueue, marketOrderService, platformEventRelay, logger,
+    legacyFundedTenantId: env.platformEvents.legacyTenantId,
+    instantStagedProvisioningEnabled: env.instantStagedProvisioningEnabled,
+    instantLocalActivationEnabled: env.instantLocalActivationEnabled,
+    instantStagingActivationEnabled: env.instantStagingActivationEnabled,
+    instantLiveEnabled: env.instantLiveEnabled,
+  });
   const breachCleanupEngine = new BreachCleanupEngine({ accountControlService, logger });
   const marginStopOutEngine = new MarginStopOutEngine({
     eventBus,
@@ -100,7 +132,7 @@ function createTradingRuntime({ marketRuntime }) {
   const trailingStopService = new TrailingStopService({ quoteStore: marketRuntime.quoteStore, eventBus, commandQueue, idempotencyService, logger });
   const trailingStopEngine = new TrailingStopEngine({ eventBus, trailingStopService, logger });
   const stateSynchronizer = new AccountStateSynchronizer({ eventBus, valuationEngine, consumers: [pendingOrderEngine, protectionTriggerEngine, trailingStopEngine], logger });
-  const riskStreamService = new RiskStreamService({ commandQueue });
+  const riskStreamService = new RiskStreamService({ commandQueue, platformEventRelay });
   const riskDayEngine = new RiskDayEngine({ eventBus, commandQueue, logger, externalOrdering: true });
   const challengeRiskEngine = new ChallengeRiskEngine({ eventBus, accountControlService, riskStreamService, logger });
   const reconciliationService = new ReconciliationService({ commandQueue, valuationEngine, pendingOrderEngine, protectionTriggerEngine, trailingStopEngine, logger });
@@ -109,6 +141,7 @@ function createTradingRuntime({ marketRuntime }) {
   async function start() {
     if (started) return;
     try {
+      await instantSettlement?.start();
       policyMetricsService.start();
       await calendarSnapshots.start();
       await valuationEngine.start();
@@ -286,6 +319,8 @@ function createTradingRuntime({ marketRuntime }) {
     pendingOrderAmendService,
     tradingPermissionPolicyService,
     readAiCalendarSnapshot: nowMs => calendarSnapshots.read(nowMs),
+    instantNewsEvidence,
+    instantSettlement,
     policyControlService,
     policyMetricsService,
     weekendHoldingEngine,

@@ -85,6 +85,14 @@ test('deposit updates balance, equity and free margin with one immutable ledger 
   assert.equal(ledgers[0].balanceAfter, '1250');
 });
 
+test('ordinary ledger mutations cannot alter an Instant balance or risk reference', async () => {
+  const { service, account, ledgers } = createFixture();
+  account.metadata = new Map([['commercialProduct', 'ACG_INSTANT']]);
+  await assert.rejects(() => service.mutate(ACCOUNT_ID, command()), { code: 'INSTANT_LEDGER_MUTATION_UNAVAILABLE' });
+  assert.equal(ledgers.length, 0);
+  assert.equal(account.state.balance, '1000');
+});
+
 test('withdrawal is recorded as a negative ledger amount', async () => {
   const { service, account, ledgers } = createFixture();
   await service.mutate(ACCOUNT_ID, command({ type: 'WITHDRAWAL', amount: '200' }));

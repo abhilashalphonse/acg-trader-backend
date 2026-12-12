@@ -2,14 +2,15 @@
 const crypto = require('crypto');
 const mongoose = require('mongoose');
 const { NewsCalendarSnapshot, NewsCalendarState } = require('./news-calendar-snapshot.model');
+const { runMongoTransaction } = require('./mongo-transaction');
 const { normalizeShowMyTrades, parseBlsIcs, combineVerifiedCalendar } = require('./free-calendar-sources');
 const DAY = 86400000;
 const KEY = 'financecalendar-high-impact';
 
 class NewsCalendarSnapshotService {
   constructor({ config, normalizeEvent, snapshotModel = NewsCalendarSnapshot, stateModel = NewsCalendarState,
-    fetchImpl = globalThis.fetch, now = Date.now, logger = null }) {
-    Object.assign(this, { config, normalizeEvent, snapshotModel, stateModel, fetch: fetchImpl, now, logger });
+    publicationModel = null, runTransaction = runMongoTransaction, fetchImpl = globalThis.fetch, now = Date.now, logger = null }) {
+    Object.assign(this, { config, normalizeEvent, snapshotModel, stateModel, publicationModel, runTransaction, fetch: fetchImpl, now, logger });
     this.owner = crypto.randomUUID();
     // Separate immutable snapshot pointers prevent old commercial-feed data from
     // being mistaken for new free-feed evidence.
@@ -80,11 +81,27 @@ class NewsCalendarSnapshotService {
     try {
       const snapshot = await this.#fetchSnapshot(nowMs);
       await this.snapshotModel.create(snapshot);
-      const published = await this.stateModel.findOneAndUpdate({ ...claim,
-        leaseUntil: mongoose.trusted({ $gt: new Date(this.now()) }),
-      }, { $set: { activeVersion: snapshot._id, leaseUntil: new Date(0), lastError: null,
-        nextRefreshAt: new Date(this.now() + (this.config.calendarProvider === 'showmytrades'
-          ? Math.max(900000, this.config.newsCalendarCacheTtlMs) : this.config.newsCalendarCacheTtlMs)) } }, { new: true }).lean();
+      const publish = async session => {
+        const publishedAt = new Date(this.now());
+        const ttl = this.config.calendarProvider === 'showmytrades'
+          ? Math.max(900000, this.config.newsCalendarCacheTtlMs) : this.config.newsCalendarCacheTtlMs;
+        const pointer = await this.stateModel.findOneAndUpdate({
+          ...claim, leaseUntil: mongoose.trusted({ $gt: publishedAt }),
+        }, { $set: {
+          activeVersion: snapshot._id, leaseUntil: new Date(0), lastError: null,
+          nextRefreshAt: new Date(publishedAt.getTime() + ttl),
+        } }, { new: true, ...(session && { session }) }).lean();
+        if (pointer && this.publicationModel) {
+          await this.publicationModel.create([{
+            _id: snapshot._id, feedKey: this.key, generation: claim.generation, publishedAt,
+            freshUntil: new Date(Math.min(snapshot.coverageTo.getTime(), snapshot.fetchedAt.getTime() + ttl)),
+            dataStatus: this.config.calendarProvider === 'showmytrades' && !this.config.freeCalendarValidated
+              ? 'PENDING_VALIDATION' : 'FRESH',
+          }], { session });
+        }
+        return pointer;
+      };
+      const published = this.publicationModel ? await this.runTransaction(publish) : await publish();
       if (published) {
         this.snapshot = Object.freeze(snapshot);
         this.lastError = null;

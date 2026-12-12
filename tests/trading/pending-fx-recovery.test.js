@@ -6,6 +6,7 @@ const EventEmitter = require('node:events');
 const { PendingOrderService } = require('../../src/modules/trading/pending-order.service');
 const { PendingOrderEngine } = require('../../src/modules/trading/pending-order-engine');
 const { CurrencyConversionEngine, setDefaultCurrencyConversionEngine } = require('../../src/modules/trading/currency-conversion-engine');
+const { instantAccountFields } = require('./fixtures/instant-risk');
 
 // Real planner, converter, service, queue and engine; persistence is in memory.
 function fixture(t, { type = 'LIMIT', status = 'PENDING', balance = '10000' } = {}) {
@@ -97,6 +98,38 @@ test('insufficient margin remains a permanent rejection after FX recovery', asyn
   assert.equal((await f.run()).operation, 'PENDING_REJECT');
   assert.equal(f.order.rejectCode, 'INSUFFICIENT_MARGIN');
   assert.equal(f.positions.length, 0);
+});
+
+test('a pending fill cannot increase Instant margin utilisation above 50 percent', async t => {
+  const f = fixture(t, { balance: '49' });
+  Object.assign(f.account, instantAccountFields(new Date().toISOString().slice(0, 10), { originalAllocation: '10' }));
+  f.account.state.dailyStartEquity = '49';
+  f.recover();
+
+  assert.equal((await f.run()).operation, 'PENDING_REJECT');
+  assert.equal(f.order.rejectCode, 'MAX_MARGIN_USAGE');
+  assert.equal(f.positions.length, 0);
+  assert.equal(f.deals.length, 0);
+  assert.equal(f.account.state.usedMargin, '0');
+});
+
+test('Instant daily pause leaves a triggered order unfilled for revalidation after the UTC rollover', async t => {
+  const f = fixture(t, { type: 'STOP_LIMIT', status: 'TRIGGERED' });
+  const today = new Date().toISOString().slice(0, 10);
+  const currentRisk = instantAccountFields(today, { dailyPausedRiskDayKey: today });
+  Object.assign(f.account, currentRisk);
+  f.account.state.dailyStartEquity = '10000';
+  f.recover();
+
+  assert.equal((await f.run()).skipped, true);
+  assert.equal(f.order.status, 'TRIGGERED');
+  assert.equal(f.order.saves, 0);
+  assert.equal(f.positions.length, 0);
+
+  const yesterday = new Date(Date.now() - 24 * 60 * 60 * 1000).toISOString().slice(0, 10);
+  f.account.instantRisk.dailyPausedRiskDayKey = yesterday;
+  assert.equal((await f.run()).operation, 'PENDING_FILL');
+  assert.equal(f.positions.length, 1);
 });
 
 test('engine retains blocked order, recovers it after restart, and retries on a qualifying tick', async t => {

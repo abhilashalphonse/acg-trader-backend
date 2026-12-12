@@ -2,6 +2,7 @@
 
 const { normalizeDecimal, subtractDecimal, compareDecimal } = require('../../shared/decimal/decimal');
 const { RiskStreamService, valuationAccountId } = require('./risk-stream.service');
+const { evaluateInstantRisk } = require('./instant-risk-policy');
 
 const BATCH_SIZE = 8;
 const RETRY_DELAY_MS = 1000;
@@ -154,7 +155,7 @@ class ChallengeRiskEngine {
       }
 
       const currentStatus = String(next.account.status || '').toUpperCase();
-      if (currentStatus === 'ACTIVE' && next.account.tradingEnabled === true) {
+      if (!Object.hasOwn(event.context || {}, 'instantRisk') && currentStatus === 'ACTIVE' && next.account.tradingEnabled === true) {
         await this.accountControlService.breach(accountId, {
           reason: outcome.reason,
           evidence: outcome.evidence,
@@ -171,6 +172,7 @@ class ChallengeRiskEngine {
 }
 
 function evaluateRiskContext(context) {
+  if (Object.hasOwn(context, 'instantRisk')) return evaluateInstantRisk(context);
   const equity = normalizeDecimal(context.equity ?? '0');
   const dailyStart = normalizeDecimal(context.dailyStartEquity ?? '0');
   const initial = normalizeDecimal(context.initialBalance ?? '0');

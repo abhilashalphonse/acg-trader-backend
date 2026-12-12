@@ -60,6 +60,27 @@ test('recovers open positions and builds account valuation from current QuoteSto
   await engine.stop();
 });
 
+test('a live Instant execution read schedules fresh UTC risk evidence even when flat', async () => {
+  const { engine, account, eventBus } = fixture();
+  try {
+    await engine.start();
+    Object.assign(account, {
+      metadata: { commercialProduct: 'ACG_INSTANT' }, riskDayKey: '2020-01-01',
+    });
+    engine.replaceAccountState(account, []);
+    let valuation;
+    eventBus.on('valuation.account.updated', value => { valuation = value; });
+    engine.overlayAccountDocument(account, { requireLive: true });
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(valuation.valuationStatus, 'LIVE');
+    assert.equal(valuation.positionCount, 0);
+    assert.equal(valuation.equity, '10000');
+    assert.ok(valuation.valuedAtMs > 0);
+  } finally {
+    await engine.stop();
+  }
+});
+
 test('valuing a reconnect snapshot cannot rewind the live execution cache', async () => {
   const { engine, account, position } = fixture();
   await engine.start();

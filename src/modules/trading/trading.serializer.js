@@ -1,5 +1,16 @@
 'use strict';
 
+const {
+  INSTANT_PRODUCT,
+  INSTANT_RISK_POLICY_VERSION,
+  INSTANT_MINIMUM_LOT,
+  INSTANT_COMMODITY_SYMBOLS,
+  LEVERAGE_CAPS,
+  isInstantProduct,
+  instantMarginUsageCap,
+} = require('./instant-execution-policy');
+const { instantJournalFields, readInstantRisk } = require('./instant-risk-policy');
+
 function decimalString(value) {
   if (value === null || value === undefined) return null;
   return value?._bsontype === 'Decimal128' || value?.constructor?.name === 'Decimal128' ? value.toString() : String(value);
@@ -31,6 +42,7 @@ function serializeAccount(doc) {
   const state = account.state || {};
   const policy = account.riskPolicy || {};
   const metadata = account.metadata instanceof Map ? Object.fromEntries(account.metadata) : (account.metadata || {});
+  const configuredMarginUsage = decimalString(policy.maxMarginUsagePercent);
   return {
     id: String(account._id), accountCode: account.accountCode, accountType: account.accountType, currency: account.currency, leverage: account.leverage, status: account.status, tradingEnabled: Boolean(account.tradingEnabled), riskDayKey: account.riskDayKey || null, riskTimezone: account.riskTimezone || 'UTC', financialRevision: Number(account.financialRevision || 0), riskSequence: Number(account.riskSequence || 0), lastEvaluatedRiskSequence: Number(account.lastEvaluatedRiskSequence || 0), riskProcessingState: account.riskProcessingState || 'RESOLVED', riskUnresolvedReason: account.riskUnresolvedReason || null, marginStopOut: { state: account.marginStopOutState || 'NONE', episodeId: account.marginStopOutEpisodeId || null, startedAt: iso(account.marginStopOutStartedAt), recoveredAt: iso(account.marginStopOutRecoveredAt), levelPercent: '50' },
     state: { initialBalance: decimalString(state.initialBalance), balance: decimalString(state.balance), equity: decimalString(state.equity), floatingPnl: decimalString(state.floatingPnl), realizedPnlToday: decimalString(state.realizedPnlToday), usedMargin: decimalString(state.usedMargin), freeMargin: decimalString(state.freeMargin), marginLevel: decimalString(state.marginLevel), dailyStartEquity: decimalString(state.dailyStartEquity) },
@@ -48,7 +60,7 @@ function serializeAccount(doc) {
       maxTotalVolume: decimalString(policy.maxTotalVolume),
       maxRiskPerTradePercent: decimalString(policy.maxRiskPerTradePercent),
       maxAggregateRiskPercent: decimalString(policy.maxAggregateRiskPercent),
-      maxMarginUsagePercent: decimalString(policy.maxMarginUsagePercent),
+      maxMarginUsagePercent: isInstantProduct(metadata) ? instantMarginUsageCap(configuredMarginUsage) : configuredMarginUsage,
       maxSingleOrderMarginPercentOfFree: decimalString(policy.maxSingleOrderMarginPercentOfFree),
       maxSymbolMarginPercentOfPermitted: decimalString(policy.maxSymbolMarginPercentOfPermitted),
       allowedSymbols: Array.isArray(policy.allowedSymbols) ? policy.allowedSymbols : [],
@@ -57,6 +69,7 @@ function serializeAccount(doc) {
     tradingPermissions: serializeTradingPermissions(account.tradingPermissions),
     tradingPermissionsVersion: Number(account.tradingPermissionsVersion || 0),
     capabilities: accountCapabilities({ account, policy, metadata }),
+    ...instantJournalFields(account),
   };
 }
 
@@ -85,16 +98,25 @@ function accountCapabilities({ account, policy, metadata }) {
     'maxSymbolMarginPercentOfPermitted',
   ].every(key => policy?.[key] == null);
   const fundedV2Confirmed = policyVersion === 'ACG_FUNDED_V2' && v2LimitsDisabled;
+  const instantOptionalStopLoss = policyVersion === INSTANT_RISK_POLICY_VERSION
+    && isInstantProduct(metadata) && readInstantRisk(account) !== null
+    && policy?.maxRiskPerTradePercent == null && policy?.maxAggregateRiskPercent == null;
 
   return {
     policyVersion,
     fundedV2Confirmed,
-    optionalStopLoss: fundedV2Confirmed,
-    manualLotWithoutStopLoss: fundedV2Confirmed,
+    optionalStopLoss: fundedV2Confirmed || instantOptionalStopLoss,
+    manualLotWithoutStopLoss: fundedV2Confirmed || instantOptionalStopLoss,
     riskPercentSizing: true,
     riskPercentSizingRequiresStopDistance: true,
     marginStopOutLevelPercent: '50',
     marginStopOutActive: String(account?.marginStopOutState || 'NONE').toUpperCase() === 'ACTIVE',
+    ...(isInstantProduct(metadata) ? {
+      commercialProduct: INSTANT_PRODUCT,
+      minimumLot: INSTANT_MINIMUM_LOT,
+      leverageCapsByAssetClass: LEVERAGE_CAPS,
+      commoditySymbols: INSTANT_COMMODITY_SYMBOLS,
+    } : {}),
   };
 }
 

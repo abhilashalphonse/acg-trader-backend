@@ -12,6 +12,7 @@ const {
 } = require('../../shared/decimal/decimal');
 const { normalizeSymbol } = require('../market-data/market.utils');
 const { calculateCommission } = require('./trading-costs');
+const { isInstantProduct, instantMarginUsageCap } = require('./instant-execution-policy');
 
 const ACG_STANDARD_RISK_POLICY = Object.freeze({
   // Percentage risk limits are ACG Funded product rules. They are disabled
@@ -391,6 +392,7 @@ function validateMarginExposure({
   requiredMargin,
   exposure,
   openingCommission = '0',
+  projectedExecutionEquity = null,
 }) {
   if (requiredMargin === null || requiredMargin === undefined || requiredMargin === '') return Object.freeze({
     projectedMarginUsagePercent: null,
@@ -401,9 +403,15 @@ function validateMarginExposure({
   const margin = normalizeDecimal(requiredMargin);
   const equity = accountEquity(account);
   const normalizedOpeningCommission = normalizeNonNegativeCost(openingCommission);
-  const projectedEquity = subtractDecimal(equity, normalizedOpeningCommission);
+  const projectedEquityAfterCommission = subtractDecimal(equity, normalizedOpeningCommission);
+  // Pending placement lacks a fill and mark pair. At execution, include the
+  // immediate marked P&L so the calculation matches the projected fill state.
+  const projectedEquity = projectedExecutionEquity ?? projectedEquityAfterCommission;
   if (compareDecimal(projectedEquity, '0') <= 0) {
-    throwLimit('Opening commission would exhaust account equity', PRE_TRADE_REJECTION_CODES.MAX_MARGIN_USAGE, {
+    const message = projectedExecutionEquity == null
+      ? 'Opening commission would exhaust account equity'
+      : 'Opening execution would exhaust account equity';
+    throwLimit(message, PRE_TRADE_REJECTION_CODES.MAX_MARGIN_USAGE, {
       equity,
       openingCommission: normalizedOpeningCommission,
       projectedEquity,
@@ -417,7 +425,9 @@ function validateMarginExposure({
     : '0';
   const projectedUsedMargin = addDecimal(usedMargin, margin);
 
-  const maxMarginUsagePercent = enabledLimit(account, 'maxMarginUsagePercent');
+  const configuredMarginUsage = enabledLimit(account, 'maxMarginUsagePercent');
+  const instant = isInstantProduct(account?.metadata);
+  const maxMarginUsagePercent = instant ? instantMarginUsageCap(configuredMarginUsage) : configuredMarginUsage;
   const permittedAccountMargin = maxMarginUsagePercent
     ? divideDecimal(multiplyDecimal(projectedEquity, maxMarginUsagePercent), '100', { scale: 8, rounding: ROUNDING.HALF_UP })
     : projectedFreeMargin;
@@ -425,7 +435,10 @@ function validateMarginExposure({
     ? subtractDecimal(permittedAccountMargin, usedMargin)
     : '0';
   const projectedMarginUsagePercent = divideDecimal(multiplyDecimal(projectedUsedMargin, '100'), projectedEquity, { scale: 8, rounding: ROUNDING.HALF_UP });
-  if (maxMarginUsagePercent && compareDecimal(projectedMarginUsagePercent, maxMarginUsagePercent) > 0) {
+  const exceedsMarginCap = maxMarginUsagePercent && (instant
+    ? compareDecimal(multiplyDecimal(projectedUsedMargin, '100'), multiplyDecimal(projectedEquity, maxMarginUsagePercent)) > 0
+    : compareDecimal(projectedMarginUsagePercent, maxMarginUsagePercent) > 0);
+  if (exceedsMarginCap) {
     throwLimit(`This order would increase margin usage above the ${maxMarginUsagePercent}% ACG limit`, PRE_TRADE_REJECTION_CODES.MAX_MARGIN_USAGE, {
       equity,
       openingCommission: normalizedOpeningCommission,
@@ -496,7 +509,7 @@ function validateMarginExposure({
   }
 
   return Object.freeze({
-    projectedEquityAfterCommission: projectedEquity,
+    projectedEquityAfterCommission,
     projectedMarginUsagePercent,
     singleOrderMarginPercentOfAvailableCapacity,
     projectedSymbolMarginPercentOfPermitted,
@@ -539,6 +552,7 @@ function validatePreTradeRiskPolicy({
   stopLoss = null,
   requiredMargin = null,
   openingCommission = '0',
+  projectedExecutionEquity = null,
   closingCommission = '0',
   riskBudget = null,
   exposure = null,
@@ -574,6 +588,7 @@ function validatePreTradeRiskPolicy({
     requiredMargin,
     exposure,
     openingCommission,
+    projectedExecutionEquity,
   });
 
   return Object.freeze({ ...measuredRisk, ...marginExposure });

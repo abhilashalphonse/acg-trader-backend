@@ -3,6 +3,7 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const { NewsCalendarSnapshotService } = require('../../src/modules/trading/news-calendar-snapshot.service');
 const { normalizeCalendarEvent } = require('../../src/modules/trading/trading-permission-policy.service');
+const { publicationReferences } = require('../../src/modules/trading/instant-news-publication');
 function fixture(fetchImpl, timeout = 30, configOverrides = {}) {
   let clock = Date.parse('2026-10-02T12:00:00Z');
   const state = { _id: configOverrides.calendarProvider === 'showmytrades' ? 'showmytrades-high-impact' : 'financecalendar-high-impact', generation: 0, leaseUntil: new Date(0), nextRefreshAt: new Date(0) };
@@ -20,6 +21,45 @@ function fixture(fetchImpl, timeout = 30, configOverrides = {}) {
   return { service: new NewsCalendarSnapshotService(options), second: () => new NewsCalendarSnapshotService(options), state, snapshots, advance: ms => { clock += ms; }, currentTime: () => clock };
 }
 const event = { id: 'cpi', timestamp: '2026-10-02T13:30:00Z', impact: 'high', currency: 'USD', title: 'US CPI' };
+
+test('staging journals only the publication that wins the pointer lease', async () => {
+  const f = fixture(async () => ({ ok: true, json: async () => [event] }));
+  const publications = [];
+  const tx = { token: 'fixture' };
+  f.service.publicationModel = { async create(rows, { session }) {
+    assert.equal(session, tx);
+    publications.push(...rows);
+  } };
+  f.service.runTransaction = async work => work(tx);
+  await f.service.tick();
+  assert.equal(publications.length, 1);
+  assert.equal(publications[0]._id, f.state.activeVersion);
+  assert.equal(publications[0].dataStatus, 'FRESH');
+  assert.equal(publications[0].freshUntil.getTime() - publications[0].publishedAt.getTime(), 60000);
+
+  f.advance(60001);
+  f.service.runTransaction = async work => {
+    f.state.generation++;
+    return work(tx);
+  };
+  await f.service.tick();
+  assert.equal(f.snapshots.size, 2);
+  assert.equal(publications.length, 1);
+  assert.equal(f.state.activeVersion, publications[0]._id);
+});
+
+test('staging coverage excludes time before publication, gaps after freshness, and superseded intervals', () => {
+  const row = (_id, published, freshUntil, dataStatus = 'FRESH') => ({
+    _id, publishedAt: new Date(published), freshUntil: new Date(freshUntil), dataStatus,
+  });
+  const references = publicationReferences({
+    symbol: 'EURUSD', from: 0, until: 100,
+    publications: [row('a', 10, 30), row('b', 40, 80), row('c', 60, 110, 'PENDING_VALIDATION')],
+  });
+  assert.deepEqual(references.map(ref => [
+    ref.snapshotVersion, ref.coverageFrom.getTime(), ref.coverageTo.getTime(), ref.dataStatus,
+  ]), [['a', 10, 30, 'FRESH'], ['b', 40, 60, 'FRESH'], ['c', 60, 100, 'PENDING_VALIDATION']]);
+});
 
 test('25 concurrent refreshes share work and a second instance reloads the durable pointer', async () => {
   let calls = 0;

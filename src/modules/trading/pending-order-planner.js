@@ -46,7 +46,7 @@ function planPendingOrder({
 
   const normalizedType = normalizeType(type);
   const normalizedSide = normalizeSide(side);
-  const normalizedVolume = validateVolume(volume, instrument);
+  const normalizedVolume = validateVolume(volume, instrument, account);
   const normalizedLimit = optionalAlignedPrice(limitPrice, instrument, 'limitPrice');
   const normalizedStop = optionalAlignedPrice(stopPrice, instrument, 'stopPrice');
   const normalizedStopLoss = optionalAlignedPrice(stopLoss, instrument, 'stopLoss');

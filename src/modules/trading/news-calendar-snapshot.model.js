@@ -27,7 +27,23 @@ const stateSchema = new Schema({
   lastError: { type: String, default: null },
 }, { versionKey: false });
 
+const publicationSchema = new Schema({
+  _id: String,
+  feedKey: { type: String, required: true, immutable: true },
+  generation: { type: Number, required: true, immutable: true },
+  publishedAt: { type: Date, required: true, immutable: true },
+  freshUntil: { type: Date, required: true, immutable: true },
+  dataStatus: { type: String, enum: ['FRESH', 'PENDING_VALIDATION'], required: true, immutable: true },
+}, { versionKey: false });
+publicationSchema.index({ feedKey: 1, generation: 1 }, { unique: true });
+publicationSchema.index({ feedKey: 1, publishedAt: 1, generation: 1 });
+publicationSchema.pre('save', function () { if (!this.isNew) throw new Error('Calendar publication history is immutable'); });
+for (const operation of ['updateOne', 'updateMany', 'findOneAndUpdate', 'replaceOne', 'findOneAndReplace', 'deleteOne', 'deleteMany', 'findOneAndDelete']) {
+  publicationSchema.pre(operation, function () { throw new Error('Calendar publication history is immutable'); });
+}
+
 module.exports = {
   NewsCalendarSnapshot: mongoose.models.NewsCalendarSnapshot || mongoose.model('NewsCalendarSnapshot', snapshotSchema),
   NewsCalendarState: mongoose.models.NewsCalendarState || mongoose.model('NewsCalendarState', stateSchema),
+  NewsCalendarPublication: mongoose.models.NewsCalendarPublication || mongoose.model('NewsCalendarPublication', publicationSchema),
 };

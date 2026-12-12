@@ -3,6 +3,8 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const { RiskStreamService } = require('../../src/modules/trading/risk-stream.service');
+const { evaluateRiskContext } = require('../../src/modules/trading/challenge-risk-engine');
+const { instantAccountFields } = require('./fixtures/instant-risk');
 
 function sessionQuery(value) {
   return {
@@ -12,8 +14,11 @@ function sessionQuery(value) {
   };
 }
 
-function createFixture() {
+function createFixture({ now = () => new Date('2026-09-26T12:00:00.000Z') } = {}) {
   const events = [];
+  const lifecycle = [];
+  const cleanup = [];
+  const outbox = [];
   const account = {
     _id: '64b000000000000000000001',
     financialRevision: 7,
@@ -63,15 +68,74 @@ function createFixture() {
     findById() { return sessionQuery(account); },
   };
 
+  const recordTo = rows => class {
+    constructor(input) { Object.assign(this, input); }
+    async save({ session }) { this.session = session; rows.push(this); }
+  };
   const service = new RiskStreamService({
     accountModel,
     eventModel: EventDoc,
     runTransaction: async work => work({ id: 'fake-session' }),
-    now: () => new Date('2026-09-26T12:00:00.000Z'),
+    lifecycleModel: recordTo(lifecycle),
+    cleanupJobModel: recordTo(cleanup),
+    platformEventRelay: { async enqueueControl(record) { outbox.push(record); } },
+    now,
   });
 
-  return { service, account, events };
+  return { service, account, events, lifecycle, cleanup, outbox };
 }
+
+test('Instant LIVE journal latches once, rolls to a fresh UTC baseline, and ignores late prior-day valuations', async () => {
+  const { service, account, events } = createFixture();
+  Object.assign(account, instantAccountFields('2026-09-25', { originalAllocation: '5000' }));
+  account.state.dailyStartEquity = '5000';
+  const valuation = {
+    accountId: account._id, complete: true, valuationStatus: 'LIVE', financialRevision: 7,
+    balance: '4850', equity: '4850', floatingPnl: '0', usedMargin: '0',
+    freeMargin: '4850', valuedAtMs: Date.parse('2026-09-25T23:59:59Z'), sequence: 12,
+  };
+  const dailyHit = await service.ingestValuation(valuation);
+  assert.equal(account.instantRisk.dailyPausedRiskDayKey, '2026-09-25');
+  assert.equal(evaluateRiskContext(dailyHit.event.context).dailyPaused, true);
+  assert.equal((await service.ingestValuation(valuation)).duplicate, true);
+  assert.equal(events.length, 1);
+  const nextDay = await service.ingestValuation({
+    ...valuation, valuedAtMs: Date.parse('2026-09-26T00:00:01Z'), sequence: 13,
+  });
+  assert.deepEqual(nextDay.created.map(item => item.type), ['RISK_DAY_ROLLOVER', 'VALUATION']);
+  assert.equal(account.riskDayKey, '2026-09-26');
+  assert.equal(account.state.dailyStartEquity, '4850');
+  assert.equal(evaluateRiskContext(nextDay.event.context).dailyPaused, false);
+  assert.equal((await service.ingestValuation(valuation)).code, 'STALE_RISK_DAY');
+  assert.equal(account.riskDayKey, '2026-09-26');
+});
+
+test('Instant floating breach completes the valuation event, terminal state, cleanup and outbox exactly once', async () => {
+  const { service, account, events, lifecycle, cleanup, outbox } = createFixture();
+  Object.assign(account, instantAccountFields('2026-09-26', { originalAllocation: '5000' }), { status: 'PAUSED' });
+  account.tenantId = 'tenant';
+  account.state.dailyStartEquity = '5100';
+  const result = await service.ingestValuation({
+    accountId: account._id, complete: true, valuationStatus: 'LIVE', financialRevision: 7,
+    balance: '5100', equity: '4950', floatingPnl: '-150', usedMargin: '120',
+    freeMargin: '4830', valuedAtMs: Date.parse('2026-09-26T12:00:00Z'), sequence: 12,
+  });
+  const outcome = evaluateRiskContext(result.event.context);
+  assert.equal(outcome.reason, 'FLOATING_LOSS_LIMIT_REACHED');
+  const completion = { state: 'BREACHED', result: outcome };
+  await service.complete(account._id, 1, completion);
+  await service.complete(account._id, 1, completion);
+  assert.equal(account.status, 'BREACHED');
+  assert.equal(account.tradingEnabled, false);
+  assert.equal(events[0].state, 'BREACHED');
+  assert.equal(lifecycle.length, 1);
+  assert.equal(lifecycle[0].metadata.sourceRiskEventId, 'e-1');
+  assert.equal(cleanup.length, 1);
+  assert.equal(cleanup[0].breachAction, 'LIQUIDATE_AND_LOCK');
+  assert.equal(cleanup[0].sourceRiskEventId, 'e-1');
+  assert.equal(outbox.length, 1);
+  assert.equal(outbox[0].session, lifecycle[0].session);
+});
 
 test('risk-day rollover and valuation receive consecutive sequences in one transaction boundary', async () => {
   const { service, account, events } = createFixture();

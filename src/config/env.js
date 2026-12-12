@@ -30,6 +30,11 @@ const schema = z.object({
   MONGODB_SERVER_SELECTION_TIMEOUT_MS: positiveInt(5000),
   INSTRUMENT_CATALOG_AUTO_SEED: booleanFromEnv.default(true),
   TRADING_API_ENABLED: booleanFromEnv.default(false),
+  INSTANT_STAGED_PROVISIONING_ENABLED: booleanFromEnv.default(false),
+  INSTANT_LOCAL_ACTIVATION_ENABLED: booleanFromEnv.default(false),
+  INSTANT_STAGING_ACTIVATION_ENABLED: booleanFromEnv.default(false),
+  INSTANT_LIVE_ENABLED: booleanFromEnv.default(false),
+  ACG_DEPLOYMENT_ENV: z.enum(['production', 'staging']).optional(),
   TRADING_PERMISSION_SHADOW_ENABLED: booleanFromEnv.default(true),
   NEWS_TRADING_ENFORCEMENT: booleanFromEnv.default(false),
   WEEKEND_HOLDING_ENFORCEMENT: booleanFromEnv.default(false),
@@ -123,6 +128,16 @@ if (!parsed.success) {
   throw new Error(`Invalid environment configuration: ${details}`);
 }
 const raw = parsed.data;
+const selectedMongoUri = raw.ACG_MONGO_RAILWAY_CUTOVER ? raw.RAILWAY_MONGODB_URI : raw.MONGODB_URI;
+
+function isLoopbackMongo(uri) {
+  try {
+    const parsedUri = new URL(uri);
+    return parsedUri.protocol === 'mongodb:' && ['127.0.0.1', '[::1]'].includes(parsedUri.hostname);
+  } catch {
+    return false;
+  }
+}
 // Unvalidated free calendar remains non-authoritative. Permission-policy evaluation
 // treats PENDING_VALIDATION as unavailable and blocks new exposure for opted-in
 // accounts; do not crash production merely to activate information-only news.
@@ -226,12 +241,17 @@ const env = Object.freeze({
   trustProxy: raw.TRUST_PROXY,
   corsOrigins: csv(raw.CORS_ORIGINS),
   shutdownTimeoutMs: raw.SHUTDOWN_TIMEOUT_MS,
-  mongoUri: raw.ACG_MONGO_RAILWAY_CUTOVER ? raw.RAILWAY_MONGODB_URI : raw.MONGODB_URI,
+  mongoUri: selectedMongoUri,
   mongoTarget: raw.ACG_MONGO_RAILWAY_CUTOVER ? 'railway' : 'atlas',
   dbMigrationMaintenance: raw.ACG_DB_MIGRATION_MAINTENANCE,
   mongoServerSelectionTimeoutMs: raw.MONGODB_SERVER_SELECTION_TIMEOUT_MS,
   instrumentCatalogAutoSeed: raw.INSTRUMENT_CATALOG_AUTO_SEED,
   tradingApiEnabled: raw.TRADING_API_ENABLED,
+  instantStagedProvisioningEnabled: raw.INSTANT_STAGED_PROVISIONING_ENABLED,
+  instantLocalActivationEnabled: raw.INSTANT_LOCAL_ACTIVATION_ENABLED && raw.NODE_ENV !== 'production',
+  instantStagingActivationEnabled: raw.INSTANT_STAGING_ACTIVATION_ENABLED && raw.ACG_DEPLOYMENT_ENV === 'staging',
+  instantLiveEnabled: raw.INSTANT_LIVE_ENABLED && raw.ACG_DEPLOYMENT_ENV === 'production'
+    && isLoopbackMongo(selectedMongoUri),
   tradingPermissions: Object.freeze({
     shadowEnabled: raw.TRADING_PERMISSION_SHADOW_ENABLED,
     newsEnforcementEnabled: raw.NEWS_TRADING_ENFORCEMENT,

@@ -1,4 +1,5 @@
 'use strict';
+const { isInstantProduct, INSTANT_PRODUCT, INSTANT_RISK_POLICY_VERSION } = require('./instant-execution-policy');
 
 const express = require('express');
 const { z } = require('zod');
@@ -6,6 +7,7 @@ const { AppError } = require('../../shared/errors/app-error');
 const { requireServicePrincipal, requireConfiguredLegacyTenant } = require('../auth/auth.middleware');
 const { serializeAccount } = require('./trading.serializer');
 const { applyPermissionUpdate } = require('./trading-permission-contract');
+const { INSTANT_ACTIVATION_SCOPE } = require('./account-control.service');
 
 const objectId = z.string().regex(/^[0-9a-fA-F]{24}$/, 'Expected a MongoDB ObjectId');
 const decimalInput = z.union([z.string().min(1), z.number().finite()]).transform(value => String(value));
@@ -27,6 +29,24 @@ const tradingPermissions = z.object({
   carryToMaster: z.literal(true).optional().default(true),
 }).strict();
 const metadataValue = z.union([z.string(), z.number(), z.boolean()]);
+const stagedInstantSchema = z.object({
+  externalRef: z.string().min(1).max(128),
+  ownerExternalRef: z.string().min(1).max(128),
+  initialBalance: z.string().min(1).max(8),
+  metadata: z.object({
+    commercialProduct: z.literal(INSTANT_PRODUCT),
+    riskPolicyVersion: z.literal(INSTANT_RISK_POLICY_VERSION),
+    fundedAccountId: z.string().min(1).max(128),
+  }).strict(),
+}).strict();
+const activateInstantSchema = z.object({
+  ownerExternalRef: z.string().min(1).max(128),
+  fundedAccountId: z.string().min(1).max(128),
+  provisioningContractHash: z.string().regex(/^[a-f0-9]{64}$/),
+  paidOrderId: z.string().min(1).max(128),
+  paymentId: objectId,
+  activationId: z.string().min(1).max(160),
+}).strict();
 const provisionSchema = z.object({ externalRef: z.string().trim().min(1).max(256), ownerExternalRef: z.string().trim().min(1).max(256).nullable().optional(), userId: objectId.nullable().optional(), accountCode: z.string().trim().min(1).max(64).optional(), accountType: z.enum(['DEMO', 'CHALLENGE', 'FUNDED']).optional().default('CHALLENGE'), currency: z.string().trim().min(3).max(8).optional().default('USD'), leverage: z.number().int().positive().max(10000).optional().default(100), initialBalance: decimalInput, activate: z.boolean().optional().default(true), riskPolicy, tradingPermissions: tradingPermissions.optional(), tradingPermissionsVersion: z.number().int().positive().optional(), riskDayKey: z.string().trim().min(1).max(32).optional(), riskTimezone: z.string().trim().min(1).max(64).optional().default('UTC'), metadata: z.record(metadataValue).optional() }).strict().superRefine((value, ctx) => { if (!value.ownerExternalRef && !value.userId) ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['ownerExternalRef'], message: 'Either ownerExternalRef or userId is required' }); });
 const restrictSchema = z.object({ reason: z.string().trim().min(1).max(256).optional(), cancelPending: z.boolean().optional() }).strict();
 const disableSchema = restrictSchema.extend({ liquidate: z.boolean().optional() }).strict();
@@ -67,6 +87,64 @@ function createAccountControlRouter(runtime, authService) {
   router.use(requireEnabled(runtime));
 
   router.post('/provision', requireServicePrincipal(authService, ["accounts:provision","accounts:write"]), async (req, res) => { const result = await runtime.accountControlService.provision({ ...parse(provisionSchema, req.body), tenantId: req.servicePrincipal.tenantId }); res.status(result.idempotentReplay ? 200 : 201).json(result); });
+  router.post('/provision-instant', requireServicePrincipal(authService, ['accounts:provision', 'accounts:write']), requireConfiguredLegacyTenant(runtime), async (req, res) => {
+    const identity = parse(stagedInstantSchema, req.body);
+    const result = await runtime.accountControlService.provisionInstantStaged({ ...identity, tenantId: req.servicePrincipal.tenantId });
+    res.status(result.idempotentReplay ? 200 : 201).json(result);
+  });
+  router.post('/:accountId/activate-instant', requireServicePrincipal(authService, INSTANT_ACTIVATION_SCOPE), requireConfiguredLegacyTenant(runtime), async (req, res) => {
+    const accountId = parseId(req.params.accountId);
+    const claims = parse(activateInstantSchema, req.body);
+    const result = await runtime.accountControlService.activateInstantLocal(accountId, claims, req.servicePrincipal);
+    res.status(result.idempotentReplay ? 200 : 201).json(result);
+  });
+  router.post('/:accountId/activate-instant-staging', requireServicePrincipal(authService, INSTANT_ACTIVATION_SCOPE), requireConfiguredLegacyTenant(runtime), async (req, res) => {
+    const accountId = parseId(req.params.accountId);
+    const claims = parse(activateInstantSchema, req.body);
+    const result = await runtime.accountControlService.activateInstantStaging(accountId, claims, req.servicePrincipal);
+    res.status(result.idempotentReplay ? 200 : 201).json(result);
+  });
+  router.post('/:accountId/activate-instant-live', requireServicePrincipal(authService, INSTANT_ACTIVATION_SCOPE), requireConfiguredLegacyTenant(runtime), async (req, res) => {
+    const accountId = parseId(req.params.accountId);
+    const claims = parse(activateInstantSchema, req.body);
+    const result = await runtime.accountControlService.activateInstantLive(accountId, claims, req.servicePrincipal);
+    res.status(result.idempotentReplay ? 200 : 201).json(result);
+  });
+  const instantSettlementRoutes = express.Router({ mergeParams: true });
+  instantSettlementRoutes.use(requireServicePrincipal(authService, 'accounts:instant-settle'), requireConfiguredLegacyTenant(runtime), async (req, _res, next) => {
+    if (!runtime.instantSettlement) throw new AppError('Instant settlement staging is disabled', { statusCode: 404, code: 'INSTANT_SETTLEMENT_DISABLED' });
+    const accountId = parseId(req.params.accountId);
+    const tenantId = String(req.servicePrincipal.tenantId);
+    await assertTenantAccount(runtime, tenantId, accountId);
+    const claimId = parse(z.string().trim().min(1).max(128), req.params.claimId);
+    req.instantSettlementScope = { tenantId, accountId, claimId };
+    next();
+  });
+  instantSettlementRoutes.get('/checkpoint', async (req, res) => {
+    res.set('Cache-Control', 'no-store').json(await runtime.instantSettlement.checkpoint(req.instantSettlementScope));
+  });
+  instantSettlementRoutes.get('/progress', async (req, res) => {
+    res.set('Cache-Control', 'no-store').json(await runtime.instantSettlement.progress(req.instantSettlementScope));
+  });
+  instantSettlementRoutes.get('/receipt', async (req, res) => {
+    res.set('Cache-Control', 'no-store').json({ receipt: await runtime.instantSettlement.receipt(req.instantSettlementScope) });
+  });
+  instantSettlementRoutes.post('/commit', async (req, res) => {
+    res.json(await runtime.instantSettlement.commit(req.instantSettlementScope, req.body));
+  });
+  router.use('/:accountId/instant-settlement/:claimId', instantSettlementRoutes);
+  router.get('/:accountId/instant-news-evidence/:dealId', requireServicePrincipal(authService, 'accounts:instant-evidence'), requireConfiguredLegacyTenant(runtime), async (req, res) => {
+    if (!runtime.instantNewsEvidence) throw new AppError('Instant staging evidence is disabled', { statusCode: 404, code: 'INSTANT_EVIDENCE_DISABLED' });
+    const accountId = parseId(req.params.accountId);
+    const tenantId = req.servicePrincipal.tenantId;
+    await assertTenantAccount(runtime, tenantId, accountId);
+    const account = await runtime.accountControlService.getById(accountId);
+    if (account.capabilities?.commercialProduct !== INSTANT_PRODUCT) {
+      throw new AppError('Instant account not found', { statusCode: 404, code: 'INSTANT_ACCOUNT_NOT_FOUND' });
+    }
+    const dealId = parse(z.string().trim().min(1).max(128), req.params.dealId);
+    res.json(await runtime.instantNewsEvidence.evaluate({ tenantId, accountId, dealId, evaluatedAt: new Date() }));
+  });
   router.get('/:accountId', requireServicePrincipal(authService, ["accounts:read","accounts:write"]), async (req, res) => { const accountId = parseId(req.params.accountId); await assertTenantAccount(runtime, req.servicePrincipal.tenantId, accountId); res.json({ account: await runtime.accountControlService.getById(accountId) }); });
   router.get('/:accountId/lifecycle', requireServicePrincipal(authService, ["accounts:read","accounts:write"]), async (req, res) => {
     const accountId = parseId(req.params.accountId); await assertTenantAccount(runtime, req.servicePrincipal.tenantId, accountId); const { limit } = parse(lifecycleQuerySchema, req.query || {});
@@ -175,6 +253,11 @@ function createAccountControlRouter(runtime, authService) {
     const account = await runtime.commandQueue.run(accountId, async () => {
       const doc = await runtime.accountControlService.accountModel.findOne({ _id: accountId, tenantId: req.servicePrincipal.tenantId });
       if (!doc) throw new AppError('Trading account was not found for this tenant', { statusCode: 404, code: 'ACCOUNT_NOT_FOUND' });
+      if (isInstantProduct(doc.metadata)) {
+        throw new AppError('Challenge policy updates are unavailable for Instant accounts', {
+          statusCode: 409, code: 'INSTANT_CHALLENGE_SYNC_FORBIDDEN',
+        });
+      }
       if (patch.riskPolicy?.dailyLoss) { doc.riskPolicy.dailyLoss.limit = patch.riskPolicy.dailyLoss.limit; if (patch.riskPolicy.dailyLoss.reference) doc.riskPolicy.dailyLoss.reference = patch.riskPolicy.dailyLoss.reference; }
       if (patch.riskPolicy?.maxLoss) { doc.riskPolicy.maxLoss.limit = patch.riskPolicy.maxLoss.limit; if (patch.riskPolicy.maxLoss.reference) doc.riskPolicy.maxLoss.reference = patch.riskPolicy.maxLoss.reference; }
       for (const key of ['profitTarget','breachAction','maxOpenPositions','maxPositionsPerSymbol','maxPendingOrders','maxPendingOrdersPerSymbol','maxPositionVolume','maxSymbolVolume','maxTotalVolume','maxRiskPerTradePercent','maxAggregateRiskPercent','maxMarginUsagePercent','maxSingleOrderMarginPercentOfFree','maxSymbolMarginPercentOfPermitted','allowedSymbols']) if (patch.riskPolicy && patch.riskPolicy[key] !== undefined) doc.riskPolicy[key] = patch.riskPolicy[key];
@@ -213,4 +296,4 @@ function parseId(value) { const result = objectId.safeParse(value); if (!result.
 function parse(schema, value) { const result = schema.safeParse(value); if (!result.success) throw validationError(result.error); return result.data; }
 function validationError(error) { return new AppError('Invalid account control command', { statusCode: 400, code: 'INVALID_ACCOUNT_CONTROL_COMMAND', details: error.issues.map(issue => ({ path: issue.path.join('.'), message: issue.message })) }); }
 
-module.exports = { createAccountControlRouter, provisionSchema, tradingPermissions, restrictSchema, disableSchema, breachSchema, closeSchema, flattenSchema, lifecycleQuerySchema, observabilityQuerySchema, challengeSyncSchema, policyTransitionSchema };
+module.exports = { createAccountControlRouter, provisionSchema, stagedInstantSchema, activateInstantSchema, tradingPermissions, restrictSchema, disableSchema, breachSchema, closeSchema, flattenSchema, lifecycleQuerySchema, observabilityQuerySchema, challengeSyncSchema, policyTransitionSchema };

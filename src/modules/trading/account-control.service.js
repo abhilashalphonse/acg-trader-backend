@@ -16,10 +16,14 @@ const { runMongoTransaction } = require('./market-order.service');
 const { dayKeyInTimezone } = require('./risk-day-engine');
 const { AccountRiskEvent } = require('./account-risk-event.model');
 const { AccountPolicyTransition } = require('./account-policy-transition.model');
+const { isInstantProduct, INSTANT_PRODUCT, INSTANT_RISK_POLICY_VERSION, LEVERAGE_CAPS } = require('./instant-execution-policy');
+const { instantStagingRiskPolicy, readInstantRisk } = require('./instant-risk-policy');
 
 const RESTRICTED_STATUSES = new Set(['BREACHED', 'DISABLED', 'CLOSED']);
 const ACG_FUNDED_V1_POLICY_VERSION = 'ACG_FUNDED_V1';
 const ACG_FUNDED_V2_POLICY_VERSION = 'ACG_FUNDED_V2';
+const INSTANT_ALLOCATIONS = Object.freeze(['1000', '2500', '5000', '10000', '20000']);
+const INSTANT_ACTIVATION_SCOPE = 'accounts:activate-instant';
 const V2_DISABLED_EXECUTION_LIMITS = Object.freeze([
   'maxRiskPerTradePercent',
   'maxAggregateRiskPercent',
@@ -35,6 +39,10 @@ class AccountControlService {
     marketOrderService = null,
     platformEventRelay = null,
     legacyFundedTenantId = null,
+    instantStagedProvisioningEnabled = false,
+    instantLocalActivationEnabled = false,
+    instantStagingActivationEnabled = false,
+    instantLiveEnabled = false,
     accountModel = TradingAccount,
     orderModel = Order,
     positionModel = Position,
@@ -52,6 +60,10 @@ class AccountControlService {
       marketOrderService,
       platformEventRelay,
       legacyFundedTenantId,
+      instantStagedProvisioningEnabled,
+      instantLocalActivationEnabled,
+      instantStagingActivationEnabled,
+      instantLiveEnabled,
       accountModel,
       orderModel,
       positionModel,
@@ -66,6 +78,57 @@ class AccountControlService {
   }
 
   async provision(command) {
+    if (isInstantProduct(command?.metadata) || String(command?.externalRef ?? '').trim().startsWith('acg-instant:')) {
+      throw new AppError('Instant provisioning requires its complete trading risk policy', {
+        statusCode: 409,
+        code: 'INSTANT_PROVISIONING_UNAVAILABLE',
+      });
+    }
+    return this.#provision(command);
+  }
+
+  async provisionInstantStaged(command) {
+    if (!this.instantStagedProvisioningEnabled) {
+      throw new AppError('Instant staging is disabled', { statusCode: 503, code: 'INSTANT_STAGING_DISABLED' });
+    }
+    if (!this.legacyFundedTenantId || String(command?.tenantId || '') !== String(this.legacyFundedTenantId)) {
+      throw new AppError('Instant staging is unavailable to this tenant', {
+        statusCode: 403, code: 'INSTANT_STAGING_TENANT_FORBIDDEN',
+      });
+    }
+    const { tenantId, ownerExternalRef, externalRef, initialBalance, metadata } = command;
+    const identity = typeof externalRef === 'string' && /^acg-instant:([a-f0-9]{64}):([1-9][0-9]*)$/.exec(externalRef);
+    if (!identity || !Number.isSafeInteger(Number(identity[2]))
+      || typeof ownerExternalRef !== 'string' || !ownerExternalRef || ownerExternalRef !== ownerExternalRef.trim() || ownerExternalRef.length > 128
+      || !INSTANT_ALLOCATIONS.includes(initialBalance) || metadata?.commercialProduct !== INSTANT_PRODUCT
+      || metadata?.riskPolicyVersion !== INSTANT_RISK_POLICY_VERSION
+      || metadata?.fundedAccountId !== `ACGI-${identity[1]}-${identity[2]}`) {
+      throw new AppError('Instant staging requires a supported immutable order-leg identity', {
+        statusCode: 400, code: 'INVALID_INSTANT_STAGING_IDENTITY',
+      });
+    }
+    return this.#provision({
+      tenantId,
+      ownerExternalRef,
+      externalRef,
+      initialBalance,
+      accountType: 'FUNDED',
+      currency: 'USD',
+      activate: false,
+      leverage: LEVERAGE_CAPS.FOREX,
+      riskPolicy: instantStagingRiskPolicy(initialBalance),
+      tradingPermissionsVersion: 1,
+      tradingPermissions: { newsTrading: true, weekendHolding: true },
+      riskTimezone: 'UTC',
+      metadata: {
+        commercialProduct: INSTANT_PRODUCT,
+        fundedAccountId: metadata.fundedAccountId,
+        riskPolicyVersion: INSTANT_RISK_POLICY_VERSION,
+      },
+    });
+  }
+
+  async #provision(command) {
     const input = normalizeProvisionCommand(command);
     const queueKey = `provision:${input.tenantId}:${input.externalRef}`;
 
@@ -76,9 +139,11 @@ class AccountControlService {
       if (input.accountType !== 'DEMO') assertPermissionContract(command.tradingPermissions, command.tradingPermissionsVersion);
 
       try {
-        const account = await this.runTransaction(async session => {
+        const { account, idempotentReplay } = await this.runTransaction(async session => {
           const raced = await this.accountModel.findOne(scope).session(session);
-          if (raced) return assertProvisionReplay(raced, input, this.legacyFundedTenantId);
+          if (raced) {
+            return { account: assertProvisionReplay(raced, input, this.legacyFundedTenantId), idempotentReplay: true };
+          }
 
           const activateImmediately = input.activate !== false;
           const created = new this.accountModel({
@@ -95,6 +160,9 @@ class AccountControlService {
             federationEnabled: activateImmediately,
             provisioningContractHash: input.provisioningContractHash,
             state: buildInitialState(input.initialBalance),
+            ...(isInstantProduct(input.metadata) ? {
+              instantRisk: { originalAllocation: input.initialBalance, highWaterBalance: input.initialBalance },
+            } : {}),
             riskPolicy: input.riskPolicy,
             tradingPermissions: input.tradingPermissions,
             tradingPermissionsVersion: input.tradingPermissionsVersion,
@@ -130,11 +198,11 @@ class AccountControlService {
             reason: activateImmediately ? 'ACCOUNT_PROVISIONED' : 'ACCOUNT_PROVISIONED_STAGED',
           }, session);
 
-          return created;
+          return { account: created, idempotentReplay: false };
         });
 
-        this.#emit('trading.account.provisioned', serializeControlledAccount(account));
-        return provisionResult(account, false);
+        if (!idempotentReplay) this.#emit('trading.account.provisioned', serializeControlledAccount(account));
+        return provisionResult(account, idempotentReplay);
       } catch (error) {
         if (error?.code !== 11000) throw error;
         const raced = await this.accountModel.findOne(scope);
@@ -150,6 +218,125 @@ class AccountControlService {
     return serializeControlledAccount(account);
   }
 
+  async activateInstantLocal(accountId, command, principal) {
+    if (!this.instantLocalActivationEnabled) {
+      throw new AppError('Local Instant activation is disabled', {
+        statusCode: 503, code: 'INSTANT_LOCAL_ACTIVATION_DISABLED',
+      });
+    }
+    return this.#activateInstant(accountId, command, principal);
+  }
+
+  async activateInstantStaging(accountId, command, principal) {
+    if (!this.instantStagingActivationEnabled || !String(command.paidOrderId || '').startsWith('ACGI-SBX-')) {
+      throw new AppError('Sandbox Instant activation is disabled for this order', {
+        statusCode: 503, code: 'INSTANT_SANDBOX_ACTIVATION_DISABLED',
+      });
+    }
+    return this.#activateInstant(accountId, command, principal);
+  }
+
+  async activateInstantLive(accountId, command, principal) {
+    if (!this.instantLiveEnabled || !/^ACGI-LIVE-[a-f0-9]{64}$/.test(command.paidOrderId || '')) {
+      throw new AppError('Live Instant activation is disabled for this order', {
+        statusCode: 503, code: 'INSTANT_LIVE_ACTIVATION_DISABLED',
+      });
+    }
+    return this.#activateInstant(accountId, command, principal);
+  }
+
+  async #activateInstant(accountId, command, principal) {
+    if (!this.legacyFundedTenantId || String(principal?.tenantId || '') !== String(this.legacyFundedTenantId)
+      || !principal?.scopes?.includes(INSTANT_ACTIVATION_SCOPE) || !principal?.clientId) {
+      throw new AppError('Instant activation requires an authorized Funded service', {
+        statusCode: 403, code: 'INSTANT_ACTIVATION_FORBIDDEN',
+      });
+    }
+    const key = String(accountId);
+    const result = await this.commandQueue.run(key, () => this.runTransaction(async session => {
+      const account = await this.accountModel.findOne({ _id: key, tenantId: principal.tenantId }).session(session);
+      if (!account) throw accountNotFound();
+      assertInstantActivationBinding(account, command);
+      if (account.instantActivationRevokedAt) {
+        throw new AppError('Instant activation has been revoked', { statusCode: 409, code: 'INSTANT_ACTIVATION_REVOKED' });
+      }
+
+      const previous = await this.lifecycleModel.findOne({
+        tenantId: account.tenantId, accountId: account._id, type: 'INSTANT_ACTIVATED',
+      }).session(session);
+      if (previous) {
+        const activation = serializeInstantActivation(previous);
+        for (const field of ['activationId', 'paidOrderId', 'paymentId']) {
+          if (activation[field] !== command[field]) throw instantActivationConflict();
+        }
+        return { account, activation, idempotentReplay: true };
+      }
+
+      await this.#assertInstantReadyForActivation(account, session);
+      const now = this.now();
+      account.riskDayKey = dayKeyInTimezone(now, 'UTC');
+      account.status = 'ACTIVE';
+      account.tradingEnabled = true;
+      account.federationEnabled = true;
+      setControlMetadata(account, 'INSTANT_ACTIVATED', now);
+      await account.save({ session });
+      const event = await this.#recordLifecycle(account, {
+        type: 'INSTANT_ACTIVATED', fromStatus: 'PAUSED', toStatus: 'ACTIVE',
+        tradingEnabledBefore: false, tradingEnabledAfter: true, reason: 'INSTANT_ACTIVATED',
+        actorRef: principal.clientId,
+        metadata: {
+          activationId: command.activationId, paymentId: command.paymentId, paidOrderId: command.paidOrderId,
+          activatedAt: now.toISOString(), provisioningContractHash: account.provisioningContractHash,
+        },
+      }, session);
+      return { account, activation: serializeInstantActivation(event), idempotentReplay: false };
+    }));
+
+    const account = serializeControlledAccount(result.account);
+    if (!result.idempotentReplay) this.#emit('trading.account.updated', account);
+    return {
+      account,
+      activation: result.activation,
+      idempotentReplay: result.idempotentReplay,
+    };
+  }
+
+  async #assertInstantReadyForActivation(account, session) {
+    const risk = readInstantRisk(account);
+    if (!risk || account.status !== 'PAUSED' || account.tradingEnabled !== false || account.federationEnabled !== false
+      || account.currency !== 'USD' || Number(account.leverage) !== LEVERAGE_CAPS.FOREX
+      || !INSTANT_ALLOCATIONS.includes(risk.originalAllocation) || risk.highWaterBalance !== risk.originalAllocation
+      || risk.dailyPausedRiskDayKey !== null || account.riskProcessingState !== 'RESOLVED'
+      || Number(account.riskSequence || 0) !== Number(account.lastEvaluatedRiskSequence || 0)
+      || String(account.marginStopOutState || 'NONE') !== 'NONE' || Number(account.financialRevision || 0) !== 0
+      || account.breachedAt || account.closedAt
+      || canonicalJson(normalizeExistingRiskPolicy(account.riskPolicy)) !== canonicalJson(normalizeRiskPolicy(instantStagingRiskPolicy(risk.originalAllocation)))
+      || account.tradingPermissions?.newsTrading !== true || account.tradingPermissions?.weekendHolding !== true
+      || account.tradingPermissionsVersion !== 1) throw instantActivationConflict();
+
+    const expectedState = buildInitialState(risk.originalAllocation);
+    for (const [field, expected] of Object.entries(expectedState)) {
+      const actual = account.state?.[field];
+      if (expected === null ? actual != null : actual == null || compareDecimal(actual, expected) !== 0) {
+        throw instantActivationConflict();
+      }
+    }
+
+    const accountId = account._id;
+    const opening = await this.ledgerModel.findOne({
+      tenantId: account.tenantId, accountId, type: 'DEPOSIT', idempotencyKey: `provision:${account.externalRef}`,
+    }).session(session);
+    if (!opening || opening.currency !== 'USD' || compareDecimal(opening.amount, risk.originalAllocation) !== 0
+      || compareDecimal(opening.balanceBefore, '0') !== 0 || compareDecimal(opening.balanceAfter, risk.originalAllocation) !== 0) {
+      throw instantActivationConflict();
+    }
+    const positions = await this.positionModel.countDocuments({ accountId, status: 'OPEN' }).session(session);
+    const orders = await this.orderModel.countDocuments({
+      accountId, status: mongoose.trusted({ $in: ['PENDING', 'TRIGGERED'] }),
+    }).session(session);
+    if (positions || orders) throw instantActivationConflict();
+  }
+
   async transitionRiskPolicy(accountId, command = {}) {
     const input = normalizePolicyTransitionCommand(command);
     const key = String(accountId);
@@ -158,6 +345,11 @@ class AccountControlService {
       const result = await this.runTransaction(async session => {
         const account = await this.accountModel.findById(key).session(session);
         if (!account) throw accountNotFound();
+        if (isInstantProduct(account.metadata)) {
+          throw new AppError('Instant uses its own versioned risk policy', {
+            statusCode: 409, code: 'POLICY_TRANSITION_ACCOUNT_INELIGIBLE',
+          });
+        }
 
         const existing = await this.policyTransitionModel
           .findOne({ accountId: account._id, migrationId: input.migrationId })
@@ -333,6 +525,7 @@ class AccountControlService {
       const result = await this.runTransaction(async session => {
         const account = await this.accountModel.findById(String(accountId)).session(session);
         if (!account) throw accountNotFound();
+        assertLegacyAccountActivation(account);
         if (RESTRICTED_STATUSES.has(account.status)) {
           throw new AppError('Terminal trading account cannot be activated', {
             statusCode: 409,
@@ -373,6 +566,7 @@ class AccountControlService {
       const result = await this.runTransaction(async session => {
         const account = await this.accountModel.findById(String(accountId)).session(session);
         if (!account) throw accountNotFound();
+        assertLegacyAccountActivation(account);
         if (
           account.status === 'ACTIVE'
           && account.tradingEnabled === true
@@ -529,17 +723,22 @@ class AccountControlService {
           return { account, changed: false, cancelledPending, terminalPreserved: true };
         }
 
-        const federationAlreadyApplied = federationEnabled === null
-          || account.federationEnabled === federationEnabled;
+        const revokeInstant = isInstantProduct(account.metadata) && status === 'PAUSED'
+          && ['ACG_INSTANT_REFUNDED', 'ACG_FUNDED_CUSTOMER_BLOCKED'].includes(reason);
+        const desiredFederation = revokeInstant ? false : federationEnabled;
+        const federationAlreadyApplied = desiredFederation === null
+          || account.federationEnabled === desiredFederation;
         const alreadyApplied = account.status === status
           && account.tradingEnabled === false
-          && federationAlreadyApplied;
+          && federationAlreadyApplied
+          && (!revokeInstant || Boolean(account.instantActivationRevokedAt));
         const fromStatus = account.status;
         const tradingEnabledBefore = account.tradingEnabled;
 
         account.status = status;
         account.tradingEnabled = false;
-        if (federationEnabled !== null) account.federationEnabled = federationEnabled;
+        if (desiredFederation !== null) account.federationEnabled = desiredFederation;
+        if (revokeInstant && !account.instantActivationRevokedAt) account.instantActivationRevokedAt = now;
         if (breach && !account.breachedAt) account.breachedAt = now;
         setControlMetadata(account, reason, now);
         await account.save({ session });
@@ -598,6 +797,8 @@ class AccountControlService {
       tradingEnabledAfter: event.tradingEnabledAfter,
       reason: String(event.reason),
       actorType: 'SERVICE',
+      actorRef: event.actorRef || null,
+      metadata: event.metadata || {},
     });
     await record.save({ session });
     return record;
@@ -942,12 +1143,19 @@ function assertProvisionReplay(account, input, legacyFundedTenantId = null) {
   if (input.accountCode && String(account.accountCode || '') !== input.accountCode) mismatches.push('accountCode');
 
   const storedContractHash = String(account.provisioningContractHash || '').trim();
+  const instant = isInstantProduct(input.metadata);
+  if (instant) {
+    const storedPolicy = readInstantRisk(account);
+    if (!storedContractHash || !storedPolicy || !isInstantProduct(account.metadata)
+      || storedPolicy.originalAllocation !== input.initialBalance || account.status !== 'PAUSED'
+      || account.tradingEnabled !== false || account.federationEnabled !== false) mismatches.push('instantStaging');
+  }
   if (storedContractHash && storedContractHash !== input.provisioningContractHash) {
     // ACG Funded account policies were repaired in place after an earlier
     // migration incorrectly cleared official account-level limits. Preserve
     // immutable provisioning hashes, but allow an idempotent replay when the
     // live account state now exactly matches the incoming Funded contract.
-    if (!legacyFundedTenantId || String(input.tenantId) !== String(legacyFundedTenantId) || !isCompatibleFundedPolicyRepairReplay(account, input)) {
+    if (instant || !legacyFundedTenantId || String(input.tenantId) !== String(legacyFundedTenantId) || !isCompatibleFundedPolicyRepairReplay(account, input)) {
       mismatches.push('provisioningContract');
     }
   } else if (!storedContractHash) {
@@ -1098,6 +1306,42 @@ function controlResult(account, extra = {}) {
   return { account: serializeControlledAccount(account), ...extra };
 }
 
+function instantActivationConflict() {
+  return new AppError('Instant activation does not match the confirmed, fully staged account', {
+    statusCode: 409, code: 'INSTANT_ACTIVATION_CONFLICT',
+  });
+}
+
+function assertInstantActivationBinding(account, command) {
+  const identity = /^acg-instant:([a-f0-9]{64}):([1-9][0-9]*)$/.exec(account.externalRef || '');
+  const metadata = account.metadata instanceof Map ? Object.fromEntries(account.metadata) : account.metadata;
+  const paidOrderId = command?.paidOrderId;
+  if (!identity || !command || !isInstantProduct(metadata) || account.accountType !== 'FUNDED'
+    || metadata.riskPolicyVersion !== INSTANT_RISK_POLICY_VERSION
+    || account.ownerExternalRef !== command.ownerExternalRef || metadata.fundedAccountId !== command.fundedAccountId
+    || command.fundedAccountId !== `ACGI-${identity[1]}-${identity[2]}`
+    || !/^[a-f0-9]{64}$/.test(account.provisioningContractHash || '')
+    || account.provisioningContractHash !== command.provisioningContractHash
+    || command.activationId !== `${account.externalRef}:activate`
+    || typeof paidOrderId !== 'string' || !paidOrderId || paidOrderId !== paidOrderId.trim() || paidOrderId.length > 128
+    || crypto.createHash('sha256').update(paidOrderId, 'utf8').digest('hex') !== identity[1]
+    || typeof command.paymentId !== 'string' || !/^[a-f0-9]{24}$/.test(command.paymentId)) throw instantActivationConflict();
+}
+
+function serializeInstantActivation(event) {
+  const receipt = event.metadata instanceof Map ? Object.fromEntries(event.metadata) : event.metadata;
+  const activatedAt = new Date(receipt?.activatedAt);
+  if (!event.eventId || !receipt?.activationId || !receipt?.paymentId || !receipt?.paidOrderId
+    || !Number.isFinite(activatedAt.getTime())) throw instantActivationConflict();
+  return {
+    activationId: receipt.activationId,
+    paidOrderId: receipt.paidOrderId,
+    paymentId: receipt.paymentId,
+    activatedAt: activatedAt.toISOString(),
+    lifecycleEventId: event.eventId,
+  };
+}
+
 function requiredString(value, field) {
   const text = String(value ?? '').trim();
   if (!text) {
@@ -1125,6 +1369,14 @@ function accountNotFound() {
   });
 }
 
+function assertLegacyAccountActivation(account) {
+  if (isInstantProduct(account.metadata)) {
+    throw new AppError('Instant activation requires its product-specific lifecycle command', {
+      statusCode: 409, code: 'INSTANT_ACTIVATION_UNAVAILABLE',
+    });
+  }
+}
+
 module.exports = {
   AccountControlService,
   normalizeProvisionCommand,
@@ -1136,4 +1388,5 @@ module.exports = {
   V2_DISABLED_EXECUTION_LIMITS,
   ACG_FUNDED_V1_POLICY_VERSION,
   ACG_FUNDED_V2_POLICY_VERSION,
+  INSTANT_ACTIVATION_SCOPE,
 };

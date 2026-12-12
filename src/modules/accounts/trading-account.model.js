@@ -55,6 +55,12 @@ const accountStateSchema = new Schema({
   dailyStartEquity: { type: Decimal128, required: true },
 }, { _id: false });
 
+const instantRiskSchema = new Schema({
+  originalAllocation: { type: Decimal128, required: true, immutable: true },
+  highWaterBalance: { type: Decimal128, required: true },
+  dailyPausedRiskDayKey: { type: String, default: null },
+}, { _id: false });
+
 const tradingAccountSchema = new Schema({
   tenantId: { type: Schema.Types.ObjectId, ref: 'Tenant', required: true, immutable: true, index: true },
   accountCode: { type: String, required: true, uppercase: true, trim: true },
@@ -69,6 +75,8 @@ const tradingAccountSchema = new Schema({
   status: { type: String, enum: ['ACTIVE', 'PAUSED', 'BREACHED', 'DISABLED', 'CLOSED'], default: 'ACTIVE', index: true },
 
   state: { type: accountStateSchema, required: true },
+  instantRisk: { type: instantRiskSchema, default: undefined },
+  instantActivationRevokedAt: { type: Date, default: undefined },
   riskPolicy: { type: riskPolicySchema, required: true, default: () => ({}) },
   tradingPermissions: { type: tradingPermissionsSchema, required: true, default: () => ({}) },
   tradingPermissionsVersion: { type: Number, default: 0, min: 0 },

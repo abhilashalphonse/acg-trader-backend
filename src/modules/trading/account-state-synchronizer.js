@@ -40,7 +40,7 @@ class AccountStateSynchronizer {
         if (kind === 'account' && change.operationType === 'update') {
           const keys = [...Object.keys(change.updateDescription?.updatedFields || {}), ...(change.updateDescription?.removedFields || [])];
           // Risk sequencing and snapshot delivery update accounts too; exclude them to avoid a feedback loop.
-          if (!keys.some(key => /^(state\.|financialRevision$|status$|tradingEnabled$|riskPolicy|tradingPermissions|riskDayKey$|riskTimezone$|executionRestrictions)/.test(key))) return;
+          if (!keys.some(key => /^(state\.|financialRevision$|status$|tradingEnabled$|riskPolicy|instantRisk|tradingPermissions|riskDayKey$|riskTimezone$|executionRestrictions)/.test(key))) return;
         }
         const id = kind === 'account' ? change.documentKey?._id : change.fullDocument?.accountId;
         if (id) this.schedule(id);

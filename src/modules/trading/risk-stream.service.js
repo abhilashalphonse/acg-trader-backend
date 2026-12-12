@@ -8,6 +8,9 @@ const { AccountRiskEvent } = require('./account-risk-event.model');
 const { runMongoTransaction } = require('./mongo-transaction');
 const { AccountCommandQueue } = require('./account-command-queue');
 const { dayKeyInTimezone } = require('./risk-day-engine');
+const { isInstantProduct } = require('./instant-execution-policy');
+const { instantJournalFields, evaluateInstantRisk, latchInstantDailyPause } = require('./instant-risk-policy');
+const { applyAccountRiskBreach } = require('./account-risk-breach');
 
 class RiskStreamService {
   constructor({
@@ -15,12 +18,18 @@ class RiskStreamService {
     eventModel = AccountRiskEvent,
     runTransaction = runMongoTransaction,
     commandQueue = new AccountCommandQueue(),
+    lifecycleModel,
+    cleanupJobModel,
+    platformEventRelay = null,
     now = () => new Date(),
   } = {}) {
     this.accountModel = accountModel;
     this.eventModel = eventModel;
     this.runTransaction = runTransaction;
     this.commandQueue = commandQueue;
+    this.lifecycleModel = lifecycleModel;
+    this.cleanupJobModel = cleanupJobModel;
+    this.platformEventRelay = platformEventRelay;
     this.now = now;
   }
 
@@ -64,8 +73,17 @@ class RiskStreamService {
       };
     }
 
-    const timezone = String(account.riskTimezone || 'UTC');
-    const currentDay = dayKeyInTimezone(this.now(), timezone);
+    const instant = isInstantProduct(account.metadata);
+    const timezone = instant ? 'UTC' : String(account.riskTimezone || 'UTC');
+    const now = this.now();
+    const instantValuedAt = instant ? Number(valuation.valuedAtMs) : null;
+    if (instant && (!Number.isSafeInteger(instantValuedAt) || instantValuedAt <= 0 || instantValuedAt > now.getTime())) {
+      return { accepted: false, code: 'INVALID_RISK_VALUATION_TIME', accountId };
+    }
+    const currentDay = dayKeyInTimezone(instant ? new Date(instantValuedAt) : now, timezone);
+    if (instant && account.riskDayKey && currentDay < account.riskDayKey) {
+      return { accepted: false, stale: true, code: 'STALE_RISK_DAY', accountId };
+    }
     const created = [];
 
     if (String(account.riskDayKey || '') !== currentDay) {
@@ -95,6 +113,7 @@ class RiskStreamService {
     }
 
     const key = valuationEventKey(valuation, currentRevision, currentDay);
+    const context = valuationContext(account, valuation, currentRevision, currentDay, timezone);
     const appended = await this.#appendWithinTransaction({
       account,
       session,
@@ -106,10 +125,13 @@ class RiskStreamService {
       riskTimezone: timezone,
       valuedAtMs: finiteNumber(valuation.valuedAtMs),
       sourceSequence: finiteNumber(valuation.sequence),
-      context: valuationContext(account, valuation, currentRevision, currentDay, timezone),
+      context,
     });
 
-    if (appended.created) created.push(appended.event);
+    if (appended.created) {
+      if (instant) latchInstantDailyPause(account, evaluateInstantRisk(context));
+      created.push(appended.event);
+    }
 
     return {
       accepted: true,
@@ -198,9 +220,18 @@ class RiskStreamService {
         return new AppError('Risk event is missing', { statusCode: 409, code: 'RISK_SEQUENCE_GAP' });
       }
       if (event.state === 'RECEIVED') {
+        const now = this.now();
+        if (state === 'BREACHED' && result?.breached && Object.hasOwn(event.context || {}, 'instantRisk')
+          && ['ACTIVE', 'PAUSED'].includes(account.status)) {
+          await applyAccountRiskBreach({
+            account, outcome: result, sequence: Number(sequence), jobKey: `valuation-breach:${sequence}`,
+            riskEventId: event._id, session, now, lifecycleModel: this.lifecycleModel,
+            cleanupJobModel: this.cleanupJobModel, platformEventRelay: this.platformEventRelay,
+          });
+        }
         event.state = state;
         event.result = result;
-        event.evaluatedAt = this.now();
+        event.evaluatedAt = now;
         await event.save({ session });
       }
       account.lastEvaluatedRiskSequence = Number(sequence);
@@ -287,6 +318,7 @@ function valuationContext(account, valuation, financialRevision, riskDayKey, ris
     marginLevel: scalar(valuation.marginLevel),
     valuationSequence: finiteNumber(valuation.sequence),
     valuedAtMs: finiteNumber(valuation.valuedAtMs),
+    ...instantJournalFields(account),
   });
 }
 

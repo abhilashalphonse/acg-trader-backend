@@ -19,6 +19,8 @@ const { executionPriceForVolume } = require('../market-data/execution-pricing');
 const { dayKeyInTimezone } = require('./risk-day-engine');
 const { calculateCommission: calculateTradingCommission, convertTradingCurrency } = require('./trading-costs');
 const { calculatePositionValuation } = require('./valuation-calculator');
+const { isInstantProduct, instantLeverageCap, INSTANT_MINIMUM_LOT } = require('./instant-execution-policy');
+const { validateInstantRiskForOpen } = require('./instant-risk-policy');
 const {
   validatePreTradeRiskPolicy,
   validateActiveExposurePolicy,
@@ -31,7 +33,7 @@ function planMarketOpen({ account, instrument, quote, side, volume, stopLoss = n
   validateQuote(quote, instrument, nowMs);
 
   const normalizedSide = normalizeSide(side);
-  const normalizedVolume = validateVolume(volume, instrument);
+  const normalizedVolume = validateVolume(volume, instrument, account);
   const execution = executionPriceForVolume({ quote, instrument, side: normalizedSide, volume: normalizedVolume });
   const fillPrice = executablePrice({ ...quote, [normalizedSide === 'BUY' ? 'ask' : 'bid']: execution.price }, normalizedSide, instrument);
   const normalizedStopLoss = optionalPrice(stopLoss, instrument);
@@ -52,6 +54,25 @@ function planMarketOpen({ account, instrument, quote, side, volume, stopLoss = n
       nowMs,
     });
   const requiredMargin = calculateRequiredMargin({ account, instrument, volume: normalizedVolume, fillPrice, currencyConverter, nowMs });
+  const openingValuationInput = {
+    account,
+    instrument,
+    quote,
+    side: normalizedSide,
+    volume: normalizedVolume,
+    fillPrice,
+    currencyConverter,
+    nowMs,
+  };
+  const instantOpeningPnl = isInstantProduct(account.metadata)
+    ? calculateImmediateOpeningPnl(openingValuationInput)
+    : null;
+  const instantProjectedState = instantOpeningPnl === null ? null : projectAccountAfterOpen({
+    account,
+    requiredMargin,
+    commission,
+    immediateOpeningPnl: instantOpeningPnl,
+  });
   const firmRisk = validatePreTradeRiskPolicy({
     account,
     instrument,
@@ -62,6 +83,7 @@ function planMarketOpen({ account, instrument, quote, side, volume, stopLoss = n
     stopLoss: normalizedStopLoss,
     requiredMargin,
     openingCommission: commission,
+    projectedExecutionEquity: instantProjectedState?.equity ?? null,
     closingCommission: estimatedCloseCommission,
     riskBudget,
     exposure,
@@ -69,17 +91,8 @@ function planMarketOpen({ account, instrument, quote, side, volume, stopLoss = n
     currencyConverter,
     nowMs,
   });
-  const immediateOpeningPnl = calculateImmediateOpeningPnl({
-    account,
-    instrument,
-    quote,
-    side: normalizedSide,
-    volume: normalizedVolume,
-    fillPrice,
-    currencyConverter,
-    nowMs,
-  });
-  const projectedAccountState = projectAccountAfterOpen({
+  const immediateOpeningPnl = instantOpeningPnl ?? calculateImmediateOpeningPnl(openingValuationInput);
+  const projectedAccountState = instantProjectedState ?? projectAccountAfterOpen({
     account,
     requiredMargin,
     commission,
@@ -214,7 +227,11 @@ function validateAccountForOpen(account, symbol, nowMs = Date.now()) {
       details: { episodeId: account.marginStopOutEpisodeId || null, stopOutLevelPercent: '50' },
     });
   }
-  validateChallengeRiskForOpen(account, nowMs);
+  if (isInstantProduct(account.metadata)) {
+    validateInstantRiskForOpen(account, dayKeyInTimezone(new Date(nowMs), 'UTC'));
+  } else {
+    validateChallengeRiskForOpen(account, nowMs);
+  }
   const allowed = account.riskPolicy?.allowedSymbols || [];
   const canonical = normalizeSymbol(symbol);
   if (allowed.length && !allowed.map(normalizeSymbol).includes(canonical)) throw new AppError('Symbol is not allowed for this trading account', { statusCode: 403, code: 'SYMBOL_NOT_ALLOWED', details: { symbol: canonical } });
@@ -308,10 +325,12 @@ function validateQuote(quote, instrument, nowMs) {
   }
 }
 
-function validateVolume(volume, instrument) {
+function validateVolume(volume, instrument, account = null) {
   let normalized;
   try { normalized = assertPositiveDecimal(volume, 'volume'); } catch (error) { throw new AppError(error.message, { statusCode: 400, code: 'INVALID_VOLUME' }); }
-  const minVolume = normalizeDecimal(instrument.minVolume);
+  const instrumentMinVolume = normalizeDecimal(instrument.minVolume);
+  const minVolume = isInstantProduct(account?.metadata) && compareDecimal(instrumentMinVolume, INSTANT_MINIMUM_LOT) < 0
+    ? INSTANT_MINIMUM_LOT : instrumentMinVolume;
   const maxVolume = normalizeDecimal(instrument.maxVolume);
   const volumeStep = normalizeDecimal(instrument.volumeStep);
   if (compareDecimal(normalized, minVolume) < 0 || compareDecimal(normalized, maxVolume) > 0) throw new AppError('Volume is outside the instrument limits', { statusCode: 400, code: 'INVALID_VOLUME_RANGE', details: { volume: normalized, minVolume, maxVolume } });
@@ -357,7 +376,8 @@ function calculateRequiredMargin({ account, instrument, volume, fillPrice, curre
   const marginCurrency = String(instrument.marginCurrency || instrument.quoteCurrency || '').toUpperCase();
   const accountLeverage = Number(account.leverage);
   const instrumentLeverage = Number(instrument.defaultLeverage);
-  const effectiveLeverage = Math.min(accountLeverage, instrumentLeverage);
+  const productCap = isInstantProduct(account.metadata) ? instantLeverageCap(instrument) : Infinity;
+  const effectiveLeverage = Math.min(accountLeverage, instrumentLeverage, productCap);
   if (!Number.isFinite(effectiveLeverage) || effectiveLeverage <= 0) {
     throw new AppError('No valid leverage is configured for margin calculation', { statusCode: 409, code: 'INVALID_LEVERAGE' });
   }

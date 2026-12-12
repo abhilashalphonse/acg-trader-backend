@@ -1,5 +1,6 @@
 'use strict';
 const { policyMetadata, attachPolicyEvidence } = require('./policy-evidence');
+const { isInstantProduct } = require('./instant-execution-policy');
 
 const mongoose = require('mongoose');
 const { AppError } = require('../../shared/errors/app-error');
@@ -40,6 +41,13 @@ const {
 } = require('./trading.serializer');
 
 const ACTIVE_PENDING_STATUSES = Object.freeze(['PENDING', 'TRIGGERED']);
+const INSTANT_TEMPORARY_TRIGGER_BLOCKERS = new Set([
+  'INSTANT_DAILY_LOSS_PAUSED',
+  'INSTANT_RISK_DAY_PENDING',
+  'RISK_STATE_UNRESOLVED',
+  'MAX_LOSS_LIMIT_REACHED',
+  'FLOATING_LOSS_LIMIT_REACHED',
+]);
 const PERMANENT_TRIGGER_REJECTIONS = new Set([
   'ACCOUNT_NOT_FOUND',
   'ACCOUNT_NOT_ACTIVE',
@@ -335,6 +343,9 @@ class PendingOrderService {
             nowMs: executionNowMs,
           });
         } catch (error) {
+          if (isInstantProduct(account?.metadata) && INSTANT_TEMPORARY_TRIGGER_BLOCKERS.has(error?.code)) {
+            return { skipped: true, order: serializeOrder(order) };
+          }
           // Missing/stale FX quotes are transient. Let the transaction abort and
           // the engine log the failure; keep the order active for a later tick.
           // That retry reloads status/expiry and rechecks the trigger and margin.

@@ -4,6 +4,7 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const { PostFillRiskService } = require('../../src/modules/trading/post-fill-risk.service');
 const { validateAccountForOpen } = require('../../src/modules/trading/execution-planner');
+const { instantAccountFields } = require('./fixtures/instant-risk');
 
 function captureModel(target) {
   return class {
@@ -125,4 +126,31 @@ test('non-breaching post-fill state is synchronously recorded as evaluated witho
   assert.equal(riskEvents[0].state, 'EVALUATED');
   assert.equal(cleanup.length, 0);
   assert.equal(lifecycle.length, 0);
+});
+
+test('a same-day Instant valuation loss latches new exposure without queuing liquidation', async () => {
+  const riskEvents = [];
+  const cleanup = [];
+  const account = Object.assign(
+    breachedAccount(),
+    instantAccountFields('2026-09-26', { originalAllocation: '5000' }),
+  );
+  Object.assign(account.state, {
+    dailyStartEquity: '5000', balance: '4900', floatingPnl: '-50', equity: '4850',
+  });
+  const service = new PostFillRiskService({
+    riskEventModel: captureModel(riskEvents),
+    cleanupJobModel: captureModel(cleanup),
+    now: () => new Date('2026-09-26T14:00:00Z'),
+  });
+  const result = await service.evaluateAndApply({
+    account, order: { _id: 'o2' }, deal: { _id: 'd2' }, session: { id: 'tx' },
+  });
+
+  assert.equal(result.outcome.dailyPaused, true);
+  assert.equal(result.breached, false);
+  assert.equal(account.instantRisk.dailyPausedRiskDayKey, '2026-09-26');
+  assert.equal(account.status, 'ACTIVE');
+  assert.equal(riskEvents[0].context.instantRisk.originalAllocation, '5000');
+  assert.equal(cleanup.length, 0);
 });

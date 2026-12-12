@@ -37,6 +37,8 @@ const {
   hasActiveExposurePolicy,
 } = require('./firm-risk-policy');
 const { serializeOrder, serializeDeal, serializePosition, serializeAccount } = require('./trading.serializer');
+const { isInstantProduct } = require('./instant-execution-policy');
+const { advanceInstantHighWater } = require('./instant-risk-policy');
 
 class MarketOrderService {
   constructor({
@@ -575,6 +577,10 @@ class MarketOrderService {
       closeReason,
     });
 
+    const instantCloseRisk = flatAfterClose && isInstantProduct(account.metadata) && ['ACTIVE', 'PAUSED'].includes(account.status)
+      ? await this.postFillRiskService?.evaluateAndApply({ account, order, deal, session, now })
+      : null;
+
     await timeAsync(timing, 'order_write', () => order.save({ session }));
     await timeAsync(timing, 'deal_write', () => deal.save({ session }));
     await timeAsync(timing, 'position_write', () => position.save({ session }));
@@ -595,7 +601,7 @@ class MarketOrderService {
       'idempotency_complete',
       () => this.#completeReservation(reservation.record._id, order.orderId, response, session, reservation.record.leaseExpiresAt),
     );
-    return { response, events: closeEvents(response, plan.fullClose) };
+    return { response, events: closeEvents(response, plan.fullClose, instantCloseRisk?.breached === true) };
   }
 
   async #reserve(accountId, scope, key, payload, tenantId = null) {
@@ -728,6 +734,7 @@ function applyCloseAccountAndPositionMutation({ account, position, plan, deal, c
   }
 
   account.state.balance = runningBalance;
+  advanceInstantHighWater(account, runningBalance);
   if (valuationComplete) {
     account.state.floatingPnl = subtractDecimal(account.state.floatingPnl, plan.realizedPnl);
   }
@@ -830,14 +837,18 @@ function openEvents(response) {
   return events;
 }
 
-function closeEvents(response, fullClose) {
-  return [
+function closeEvents(response, fullClose, breached = false) {
+  const events = [
     ['trading.order.accepted', response.order],
     ['trading.order.filled', response.order],
     ['trading.deal.created', response.deal],
     [fullClose ? 'trading.position.closed' : 'trading.position.updated', response.position],
     ['trading.account.updated', response.account],
   ];
+  if (breached) {
+    events.push(['trading.account.breached', response.account]);
+  }
+  return events;
 }
 
 function assertManualCloseSessionOpen({ instrument, source = 'API', reason = null, nowMs = Date.now() } = {}) {

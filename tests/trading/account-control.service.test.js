@@ -2,6 +2,7 @@
 
 const test = require('node:test');
 const assert = require('node:assert/strict');
+const { createHash } = require('node:crypto');
 const {
   AccountControlService,
   normalizeProvisionCommand,
@@ -34,6 +35,7 @@ function createFakeModels() {
       Object.assign(this, input);
       this._id = input._id || String(seq++).padStart(24, '0');
       this.metadata = input.metadata instanceof Map ? input.metadata : new Map(Object.entries(input.metadata || {}));
+      this.riskProcessingState ??= 'RESOLVED';
     }
     async save() { records.set(String(this._id), this); return this; }
     static findOne(filter) {
@@ -50,11 +52,17 @@ function createFakeModels() {
   class FakeLedger {
     constructor(input) { Object.assign(this, input); }
     async save() { ledgerRecords.push(this); return this; }
+    static findOne(filter) {
+      return query(() => ledgerRecords.find(row => Object.entries(filter).every(([key, value]) => row[key] === value)) || null);
+    }
   }
 
   class FakeLifecycle {
-    constructor(input) { Object.assign(this, input); }
+    constructor(input) { Object.assign(this, input); this.eventId ??= 'lifecycle-' + (lifecycleRecords.length + 1); }
     async save() { lifecycleRecords.push(this); return this; }
+    static findOne(filter) {
+      return query(() => lifecycleRecords.find(row => Object.entries(filter).every(([key, value]) => row[key] === value)) || null);
+    }
   }
 
   class FakeRiskEvent {
@@ -83,6 +91,7 @@ function createFakeModels() {
 
   const cancelled = [];
   const orderModel = {
+    countDocuments() { return query(() => 0); },
     async updateMany(filter, update) {
       cancelled.push({ filter, update });
       return { modifiedCount: 2 };
@@ -90,7 +99,7 @@ function createFakeModels() {
   };
   const positionModel = {
     find() { return { select() { return { async lean() { return []; } }; } }; },
-    async countDocuments() { return 0; },
+    countDocuments() { return query(() => 0); },
   };
 
   return {
@@ -153,6 +162,137 @@ test('normalizeProvisionCommand builds a tenant-scoped challenge account safely'
   assert.equal(command.tradingPermissions.weekendHolding, true);
   assert.equal(command.tradingPermissions.newsRestrictionBeforeMinutes, 5);
   assert.equal(buildInitialState('100000').freeMargin, '100000');
+});
+
+test('ordinary provisioning cannot create an Instant account before the complete policy is wired', async () => {
+  const models = createFakeModels();
+  const service = createService(models);
+  const payload = {
+    tenantId: TENANT_ID,
+    externalRef: 'instant-order-leg',
+    ownerExternalRef: 'instant-customer',
+    accountType: 'FUNDED',
+    initialBalance: '5000',
+    metadata: { commercialProduct: 'ACG_INSTANT' },
+    tradingPermissions: { newsTrading: true, weekendHolding: true },
+    tradingPermissionsVersion: 1,
+  };
+
+  for (const activate of [true, false]) {
+    await assert.rejects(() => service.provision({ ...payload, activate }),
+      error => error.code === 'INSTANT_PROVISIONING_UNAVAILABLE');
+  }
+  assert.equal(models.records.size, 0);
+  assert.equal(models.ledgerRecords.length, 0);
+  assert.equal(models.lifecycleRecords.length, 0);
+});
+
+test('ordinary lifecycle controls cannot activate or resume a staged Instant account', async () => {
+  const models = createFakeModels();
+  const service = createService(models);
+  const account = new models.FakeAccount({
+    tenantId: TENANT_ID,
+    status: 'PAUSED',
+    tradingEnabled: false,
+    federationEnabled: false,
+    metadata: { commercialProduct: 'ACG_INSTANT' },
+  });
+  await account.save();
+  await assert.rejects(() => service.activate(account._id), { code: 'INSTANT_ACTIVATION_UNAVAILABLE' });
+  await assert.rejects(() => service.resume(account._id), { code: 'INSTANT_ACTIVATION_UNAVAILABLE' });
+  assert.equal(account.status, 'PAUSED');
+  assert.equal(account.tradingEnabled, false);
+  assert.equal(models.lifecycleRecords.length, 0);
+});
+
+test('staged-only Instant provisioning is tenant-bound, policy-owned, and idempotent', async () => {
+  const models = createFakeModels();
+  const hash = 'a'.repeat(64);
+  const payload = {
+    tenantId: TENANT_ID,
+    externalRef: `acg-instant:${hash}:1`,
+    ownerExternalRef: 'customer',
+    initialBalance: '5000',
+    metadata: {
+      commercialProduct: 'ACG_INSTANT', riskPolicyVersion: 'ACG_INSTANT_V5', fundedAccountId: `ACGI-${hash}-1`,
+    },
+  };
+  const disabled = createService(models, { legacyFundedTenantId: TENANT_ID });
+  await assert.rejects(() => disabled.provisionInstantStaged(payload), { code: 'INSTANT_STAGING_DISABLED' });
+  const service = createService(models, { legacyFundedTenantId: TENANT_ID, instantStagedProvisioningEnabled: true });
+  await assert.rejects(() => service.provisionInstantStaged({ ...payload, tenantId: 'other' }), { code: 'INSTANT_STAGING_TENANT_FORBIDDEN' });
+  await assert.rejects(
+    () => service.provisionInstantStaged({ ...payload, metadata: { ...payload.metadata, fundedAccountId: `ACGI-${hash}-2` } }),
+    { code: 'INVALID_INSTANT_STAGING_IDENTITY' },
+  );
+  await assert.rejects(
+    () => service.provision({ ...payload, metadata: {}, tradingPermissions: { newsTrading: true, weekendHolding: true }, tradingPermissionsVersion: 1 }),
+    { code: 'INSTANT_PROVISIONING_UNAVAILABLE' },
+  );
+  const staged = await service.provisionInstantStaged(payload);
+  const replay = await service.provisionInstantStaged(payload);
+  assert.equal(staged.idempotentReplay, false);
+  assert.equal(replay.idempotentReplay, true);
+  assert.equal(staged.account.id, replay.account.id);
+  assert.match(staged.account.provisioningContractHash, /^[a-f0-9]{64}$/);
+  assert.equal(staged.account.status, 'PAUSED');
+  assert.equal(staged.account.federationEnabled, false);
+  assert.equal(staged.account.tradingEnabled, false);
+  assert.equal(staged.account.currency, 'USD');
+  assert.equal(staged.account.riskTimezone, 'UTC');
+  assert.equal(staged.account.riskPolicy.dailyLoss.limit, '150');
+  assert.equal(staged.account.riskPolicy.maxLoss.limit, '300');
+  assert.equal(staged.account.instantRisk.permanentFloor, '4700');
+  assert.equal(staged.account.instantRisk.originalAllocation, '5000');
+  assert.equal(staged.account.capabilities.policyVersion, 'ACG_INSTANT_V5');
+  assert.equal(staged.account.challenge.fundedAccountId, payload.metadata.fundedAccountId);
+  assert.equal(models.ledgerRecords.length, 1);
+  assert.equal(models.lifecycleRecords.length, 1);
+  await assert.rejects(() => service.provisionInstantStaged({ ...payload, initialBalance: '2500' }), { code: 'ACCOUNT_PROVISIONING_CONFLICT' });
+  await assert.rejects(() => service.activate(staged.account.id), { code: 'INSTANT_ACTIVATION_UNAVAILABLE' });
+});
+
+test('Instant sandbox activation replays one receipt and cannot reopen after a refund or access pause', async () => {
+  const models = createFakeModels();
+  const stagedService = createService(models, {
+    legacyFundedTenantId: TENANT_ID,
+    instantStagedProvisioningEnabled: true,
+    instantStagingActivationEnabled: true,
+  });
+  const principal = { tenantId: TENANT_ID, clientId: 'staging-worker', scopes: ['accounts:activate-instant'] };
+  for (const reason of ['ACG_INSTANT_REFUNDED', 'ACG_FUNDED_CUSTOMER_BLOCKED']) {
+    const paidOrderId = 'ACGI-SBX-' + reason;
+    const hash = createHash('sha256').update(paidOrderId).digest('hex');
+    const externalRef = 'acg-instant:' + hash + ':1';
+    const fundedAccountId = 'ACGI-' + hash + '-1';
+    const ownerExternalRef = 'fixture-owner';
+    const staged = await stagedService.provisionInstantStaged({
+      tenantId: TENANT_ID, externalRef, ownerExternalRef, initialBalance: '5000',
+      metadata: { commercialProduct: 'ACG_INSTANT', riskPolicyVersion: 'ACG_INSTANT_V5', fundedAccountId },
+    });
+    const id = staged.account.id;
+    const command = {
+      ownerExternalRef, fundedAccountId, paidOrderId, paymentId: 'b'.repeat(24),
+      provisioningContractHash: staged.account.provisioningContractHash,
+      activationId: externalRef + ':activate',
+    };
+    const disabled = createService(models, { legacyFundedTenantId: TENANT_ID });
+    await assert.rejects(disabled.activateInstantStaging(id, command, principal), { code: 'INSTANT_SANDBOX_ACTIVATION_DISABLED' });
+    await assert.rejects(stagedService.activateInstantStaging(id, command, { ...principal, scopes: ['accounts:write'] }), { code: 'INSTANT_ACTIVATION_FORBIDDEN' });
+    if (reason === 'ACG_INSTANT_REFUNDED') {
+      const first = await stagedService.activateInstantStaging(id, command, principal);
+      const replay = await stagedService.activateInstantStaging(id, command, principal);
+      assert.equal(first.account.tradingEnabled, true);
+      assert.equal(replay.idempotentReplay, true);
+      assert.deepEqual(first.activation, replay.activation);
+    }
+    const paused = await stagedService.pause(id, { reason, cancelPending: true });
+    assert.equal(paused.account.tradingEnabled, false);
+    assert.equal(paused.account.federationEnabled, false);
+    await assert.rejects(stagedService.activateInstantStaging(id, command, principal), { code: 'INSTANT_ACTIVATION_REVOKED' });
+    await assert.rejects(stagedService.resume(id), { code: 'INSTANT_ACTIVATION_UNAVAILABLE' });
+  }
+  assert.equal(models.lifecycleRecords.filter(event => event.type === 'INSTANT_ACTIVATED').length, 1);
 });
 
 test('provision atomically creates opening ledger and lifecycle audit records', async () => {

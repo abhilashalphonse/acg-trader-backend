@@ -13,7 +13,7 @@ const accountLifecycleEventSchema = new Schema({
     type: String,
     required: true,
     immutable: true,
-    enum: ['PROVISIONED', 'PAUSED', 'RESUMED', 'DISABLED', 'BREACHED', 'CLOSING', 'CLOSED'],
+    enum: ['PROVISIONED', 'PAUSED', 'RESUMED', 'DISABLED', 'BREACHED', 'CLOSING', 'CLOSED', 'INSTANT_ACTIVATED'],
     index: true,
   },
   fromStatus: { type: String, default: null, immutable: true },
@@ -30,6 +30,10 @@ const accountLifecycleEventSchema = new Schema({
 });
 
 accountLifecycleEventSchema.index({ tenantId: 1, accountId: 1, createdAt: 1, _id: 1 });
+accountLifecycleEventSchema.index({ tenantId: 1, accountId: 1, type: 1 }, {
+  unique: true,
+  partialFilterExpression: { type: 'INSTANT_ACTIVATED' },
+});
 
 accountLifecycleEventSchema.pre('save', function preventMutation() {
   if (!this.isNew) throw new Error('Account lifecycle events are immutable');

@@ -2,9 +2,10 @@
 
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const { planMarketOpen, planMarketClose, calculateAdverseSlippage } = require('../../src/modules/trading/execution-planner');
+const { planMarketOpen, planMarketClose, calculateAdverseSlippage, calculateRequiredMargin } = require('../../src/modules/trading/execution-planner');
 const { loadOpenExposure } = require('../../src/modules/trading/market-order.service');
 const { multiplyDecimal } = require('../../src/shared/decimal/decimal');
+const { instantAccountFields } = require('./fixtures/instant-risk');
 
 function account(overrides = {}) {
   return {
@@ -20,6 +21,8 @@ function account(overrides = {}) {
       freeMargin: '100000',
       usedMargin: '0',
       realizedPnlToday: '0',
+      floatingPnl: '0',
+      dailyStartEquity: '1000',
     },
     ...overrides,
   };
@@ -70,6 +73,124 @@ test('market BUY fills at ask and reserves exact margin', () => {
   assert.equal(plan.requiredMargin, '1100.05');
   assert.equal(plan.commission, '0');
   assert.equal(plan.quoteSequence, 42);
+});
+
+test('market opens on Instant use the product leverage cap without changing other funded accounts', () => {
+  const command = {
+    instrument: instrument({ assetClass: 'FOREX' }),
+    quote: quote(),
+    side: 'BUY',
+    volume: '1',
+    nowMs: 10_100,
+  };
+  const instant = account({
+    ...instantAccountFields('1970-01-01'),
+    metadata: new Map([['commercialProduct', 'ACG_INSTANT']]),
+  });
+  const master = account({ accountType: 'FUNDED', metadata: { riskPolicyVersion: 'ACG_FUNDED_V2' } });
+
+  assert.equal(planMarketOpen({ ...command, account: instant }).requiredMargin, '2200.1');
+  assert.equal(planMarketOpen({ ...command, account: master }).requiredMargin, '1100.05');
+});
+
+test('Instant enforces its 0.01 minimum lot on entry even if the instrument permits less', () => {
+  const command = {
+    instrument: instrument({ assetClass: 'FOREX', minVolume: '0.001', volumeStep: '0.001' }),
+    quote: quote(),
+    side: 'BUY',
+    volume: '0.005',
+    nowMs: 10_100,
+  };
+  assert.equal(planMarketOpen({ ...command, account: account() }).volume, '0.005');
+  assert.throws(
+    () => planMarketOpen({ ...command, account: account(instantAccountFields('1970-01-01')) }),
+    error => error.code === 'INVALID_VOLUME_RANGE' && error.details.minVolume === '0.01',
+  );
+});
+
+test('Instant accepts manual lot orders without a stop while risk-budget orders need a stop distance', () => {
+  const command = {
+    account: account(instantAccountFields('1970-01-01')),
+    instrument: instrument({ assetClass: 'FOREX' }),
+    quote: quote(),
+    side: 'BUY',
+    volume: '0.1',
+    nowMs: 10_100,
+  };
+  assert.equal(planMarketOpen(command).stopLoss, null);
+  assert.throws(() => planMarketOpen({ ...command, riskBudget: '10' }), { code: 'RISK_BUDGET_REQUIRES_SL' });
+});
+
+test('Instant margin preserves stricter account and instrument constraints', () => {
+  const instant = account({ metadata: { commercialProduct: 'ACG_INSTANT' } });
+  const command = { account: instant, fillPrice: '1', volume: '1' };
+  for (const [assetClass, symbol, margin] of [
+    ['FOREX', 'EURUSD', '30'],
+    ['METAL', 'XAUUSD', '100'],
+    ['ENERGY', 'WTIUSD', '100'],
+    ['INDEX', 'US500', '100'],
+    ['CRYPTO', 'BTCUSD', '750'],
+    ['OTHER', 'CORN', '100'],
+  ]) {
+    const specification = instrument({ assetClass, symbol, contractSize: '1500' });
+    assert.equal(calculateRequiredMargin({ ...command, instrument: specification }), margin, symbol);
+  }
+
+  const gold = instrument({ assetClass: 'METAL', symbol: 'XAUUSD', contractSize: '1500' });
+  assert.equal(calculateRequiredMargin({ ...command, account: { ...instant, leverage: 10 }, instrument: gold }), '150');
+  assert.equal(calculateRequiredMargin({ ...command, instrument: { ...gold, defaultLeverage: 5 } }), '300');
+  assert.equal(calculateRequiredMargin({ ...command, instrument: { ...gold, marginRate: '0.2' } }), '300');
+});
+
+test('Instant exposure is blocked for equities and unmapped asset classes', () => {
+  const instant = account({ metadata: { commercialProduct: 'ACG_INSTANT' } });
+  for (const assetClass of ['EQUITY', 'OTHER', '', 'constructor']) {
+    const command = {
+      account: instant,
+      instrument: instrument({ assetClass, symbol: 'UNMAPPED' }),
+      fillPrice: '1',
+      volume: '1',
+    };
+    assert.throws(() => calculateRequiredMargin(command), error => error.code === 'SYMBOL_NOT_ALLOWED');
+  }
+});
+
+test('Instant blocks fills above 50 percent of exact projected marked equity', () => {
+  const command = {
+    instrument: instrument({ assetClass: 'FOREX' }),
+    quote: quote(),
+    side: 'BUY',
+    volume: '1',
+    nowMs: 10_100,
+  };
+  function fundedAtEquity(equity, overrides = {}) {
+    return account({
+      accountType: 'FUNDED',
+      leverage: 50,
+      state: { ...account().state, balance: equity, equity, freeMargin: equity },
+      ...overrides,
+    });
+  }
+  const instant = instantAccountFields('1970-01-01');
+  const atLimit = planMarketOpen({ ...command, account: fundedAtEquity('4410.2', instant) });
+  assert.equal(atLimit.requiredMargin, '2200.1');
+  assert.equal(atLimit.projectedAccountState.equity, '4400.2');
+  assert.throws(
+    () => planMarketOpen({ ...command, account: fundedAtEquity('4410.1999999999', instant) }),
+    error => error.code === 'MAX_MARGIN_USAGE' && error.details.maxMarginUsagePercent === '50',
+  );
+  assert.throws(
+    () => planMarketOpen({
+      ...command,
+      account: fundedAtEquity('5000', { ...instant, riskPolicy: { maxMarginUsagePercent: '40' } }),
+    }),
+    error => error.code === 'MAX_MARGIN_USAGE' && error.details.maxMarginUsagePercent === '40',
+  );
+  const legacy = planMarketOpen({
+    ...command,
+    account: fundedAtEquity('4410.1999999999', { riskPolicy: { maxMarginUsagePercent: '50' } }),
+  });
+  assert.equal(legacy.requiredMargin, '2200.1');
 });
 
 test('market SELL fills at bid and applies per-lot commission', () => {

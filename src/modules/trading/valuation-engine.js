@@ -5,6 +5,7 @@ const { AppError } = require('../../shared/errors/app-error');
 const { addDecimal, subtractDecimal } = require('../../shared/decimal/decimal');
 const { TradingAccount } = require('../accounts/trading-account.model');
 const { Position } = require('./position.model');
+const { isInstantProduct } = require('./instant-execution-policy');
 const {
   calculatePositionValuation,
   aggregateAccountValuation,
@@ -232,6 +233,10 @@ class ValuationEngine {
       });
     }
     if (!projection.complete) return projection;
+    if (projection.valuationStatus === 'LIVE' && isInstantProduct(account.metadata)
+      && account.riskDayKey !== new Date().toISOString().slice(0, 10)) {
+      this.scheduleAccountRevalue(account._id || account.id);
+    }
     const balance = account.state.balance.toString();
     account.state.floatingPnl = projection.floatingPnl;
     account.state.equity = addDecimal(balance, projection.floatingPnl);
