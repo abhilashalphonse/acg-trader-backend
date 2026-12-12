@@ -9,7 +9,7 @@ const { CurrencyConversionEngine, setDefaultCurrencyConversionEngine } = require
 const { instantAccountFields } = require('./fixtures/instant-risk');
 
 // Real planner, converter, service, queue and engine; persistence is in memory.
-function fixture(t, { type = 'LIMIT', status = 'PENDING', balance = '10000' } = {}) {
+function fixture(t, { type = 'LIMIT', status = 'PENDING', balance = '10000', fxInstrument = false } = {}) {
   const bus = new EventEmitter();
   const positions = [], deals = [], errors = [];
   let fx = null;
@@ -19,11 +19,13 @@ function fixture(t, { type = 'LIMIT', status = 'PENDING', balance = '10000' } = 
   const account = { _id: 'account', accountType: 'DEMO', status: 'ACTIVE', tradingEnabled: true,
     currency: 'EUR', leverage: 100, riskPolicy: {}, state: { balance, equity: balance, freeMargin: balance,
       floatingPnl: '0', usedMargin: '0' }, async save() {} };
-  const instrument = { symbol: 'BTCUSD', assetClass: 'CRYPTO', status: 'ACTIVE', executionEnabled: true,
-    quoteCurrency: 'USD', marginCurrency: 'USD', contractSize: '1', tickSize: '0.01',
-    minVolume: '0.01', maxVolume: '100', volumeStep: '0.01', defaultLeverage: 2,
+  const instrument = {
+    symbol: fxInstrument ? 'GBPUSD' : 'BTCUSD', assetClass: fxInstrument ? 'FOREX' : 'CRYPTO',
+    status: 'ACTIVE', executionEnabled: true,
+    quoteCurrency: 'USD', marginCurrency: 'USD', contractSize: fxInstrument ? '25' : '1', tickSize: '0.01',
+    minVolume: '0.01', maxVolume: '100', volumeStep: '0.01', defaultLeverage: fxInstrument ? 50 : 2,
     commissionPerLot: '0', tradingSessions: [], maxQuoteAgeMs: 10000 };
-  const order = { _id: 'order', orderId: 'ord-1', accountId: 'account', symbol: 'BTCUSD', side: 'BUY', type, status,
+  const order = { _id: 'order', orderId: 'ord-1', accountId: 'account', symbol: instrument.symbol, side: 'BUY', type, status,
     requestedVolume: '1', filledVolume: '0', limitPrice: '110', stopPrice: '90', expiresAt: null,
     saves: 0, async save() { this.saves++; } };
   const query = value => ({ session: async () => value });
@@ -37,7 +39,7 @@ function fixture(t, { type = 'LIMIT', status = 'PENDING', balance = '10000' } = 
   const engine = new PendingOrderEngine({ eventBus: bus, pendingOrderService: service, orderModel,
     expiryCheckMs: 60000, logger: { info() {}, error(data) { errors.push(data.err.code); } } });
   t.after(() => engine.stop());
-  const tick = (ask = 100) => ({ symbol: 'BTCUSD', bid: ask, ask, isStale: false, receivedAtMs: Date.now() });
+  const tick = (ask = 100) => ({ symbol: instrument.symbol, bid: ask, ask, isStale: false, receivedAtMs: Date.now() });
   const run = (ask = 100) => service.executePendingOrder({ accountId: 'account', orderId: 'order', tick: tick(ask) });
   const recover = () => { fx = { bid: 2, ask: 2, receivedAtMs: Date.now(), isStale: false }; };
   const stale = () => { fx = { bid: 2, ask: 2, receivedAtMs: Date.now() - 10000, isStale: false }; };
@@ -101,7 +103,7 @@ test('insufficient margin remains a permanent rejection after FX recovery', asyn
 });
 
 test('a pending fill cannot increase Instant margin utilisation above 50 percent', async t => {
-  const f = fixture(t, { balance: '49' });
+  const f = fixture(t, { balance: '49', fxInstrument: true });
   Object.assign(f.account, instantAccountFields(new Date().toISOString().slice(0, 10), { originalAllocation: '10' }));
   f.account.state.dailyStartEquity = '49';
   f.recover();
@@ -114,7 +116,7 @@ test('a pending fill cannot increase Instant margin utilisation above 50 percent
 });
 
 test('Instant daily pause leaves a triggered order unfilled for revalidation after the UTC rollover', async t => {
-  const f = fixture(t, { type: 'STOP_LIMIT', status: 'TRIGGERED' });
+  const f = fixture(t, { type: 'STOP_LIMIT', status: 'TRIGGERED', fxInstrument: true });
   const today = new Date().toISOString().slice(0, 10);
   const currentRisk = instantAccountFields(today, { dailyPausedRiskDayKey: today });
   Object.assign(f.account, currentRisk);
@@ -130,6 +132,18 @@ test('Instant daily pause leaves a triggered order unfilled for revalidation aft
   f.account.instantRisk.dailyPausedRiskDayKey = yesterday;
   assert.equal((await f.run()).operation, 'PENDING_FILL');
   assert.equal(f.positions.length, 1);
+});
+
+test('a pre-existing pending order outside the Instant launch FX list cannot fill', async t => {
+  const f = fixture(t);
+  Object.assign(f.account, instantAccountFields(new Date().toISOString().slice(0, 10)));
+  f.account.state.dailyStartEquity = '10000';
+  f.recover();
+
+  assert.equal((await f.run()).operation, 'PENDING_REJECT');
+  assert.equal(f.order.rejectCode, 'SYMBOL_NOT_ALLOWED');
+  assert.equal(f.positions.length, 0);
+  assert.equal(f.deals.length, 0);
 });
 
 test('engine retains blocked order, recovers it after restart, and retries on a qualifying tick', async t => {
