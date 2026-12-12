@@ -1,0 +1,128 @@
+{
+  "version": 1,
+  "reviewedAt": "2026-12-12T04:30:00Z",
+  "coverage": [],
+  "events": [
+    {
+      "id": "boj-decision-2026-12-18",
+      "currency": "JPY",
+      "series": "rate-decision",
+      "date": "2026-12-18",
+      "title": "Bank of Japan monetary policy statement",
+      "status": "tentative",
+      "timestamp": null,
+      "qualifies": false,
+      "sourceUrl": "https://www.boj.or.jp/en/about/calendar/index.htm"
+    },
+    {
+      "id": "cnb-decision-2026-12-17",
+      "currency": "CZK",
+      "series": "rate-decision",
+      "date": "2026-12-17",
+      "title": "Czech National Bank rate decision",
+      "status": "scheduled",
+      "timestamp": "2026-12-17T13:30:00Z",
+      "qualifies": false,
+      "sourceUrl": "https://www.cnb.cz/en/cnb-news/news/Dates-of-the-CNB-Boards-meetings-in-2026-00001"
+    },
+    {
+      "id": "dst-cpi-2026-11",
+      "currency": "DKK",
+      "series": "consumer-prices",
+      "date": "2026-12-10",
+      "title": "Denmark consumer price index",
+      "status": "scheduled",
+      "timestamp": "2026-12-10T07:00:00Z",
+      "qualifies": false,
+      "sourceUrl": "https://www.dst.dk/en/Statistik/planlagte"
+    },
+    {
+      "id": "ksh-cpi-2026-11",
+      "currency": "HUF",
+      "series": "consumer-prices",
+      "date": "2026-12-08",
+      "title": "Hungary consumer price index",
+      "status": "scheduled",
+      "timestamp": "2026-12-08T07:30:00Z",
+      "qualifies": false,
+      "sourceUrl": "https://www.ksh.hu/gyorstajekoztatok/far/far2611.html"
+    },
+    {
+      "id": "mnb-decision-2026-12-15",
+      "currency": "HUF",
+      "series": "rate-decision",
+      "date": "2026-12-15",
+      "title": "Magyar Nemzeti Bank rate decision",
+      "status": "tentative",
+      "timestamp": null,
+      "qualifies": false,
+      "sourceUrl": "https://www.mnb.hu/en/monetary-policy/the-monetary-council"
+    },
+    {
+      "id": "banxico-decision-2026-12-17",
+      "currency": "MXN",
+      "series": "rate-decision",
+      "date": "2026-12-17",
+      "title": "Banco de México rate decision",
+      "status": "scheduled",
+      "timestamp": "2026-12-17T19:00:00Z",
+      "qualifies": false,
+      "sourceUrl": "https://www.banxico.org.mx/politica-monetaria/d/%7B3B4BDA5B-E7E8-E414-2066-DA0CB3F7C36F%7D.pdf"
+    },
+    {
+      "id": "norges-decision-2026-12-17",
+      "currency": "NOK",
+      "series": "rate-decision",
+      "date": "2026-12-17",
+      "title": "Norges Bank rate decision",
+      "status": "scheduled",
+      "timestamp": "2026-12-17T09:00:00Z",
+      "qualifies": false,
+      "sourceUrl": "https://www.norges-bank.no/en/news-events/calendar/policy-rate-decisions/26-12-17/"
+    },
+    {
+      "id": "riksbank-decision-2026-12-16",
+      "currency": "SEK",
+      "series": "rate-decision",
+      "date": "2026-12-16",
+      "title": "Riksbank rate decision",
+      "status": "scheduled",
+      "timestamp": "2026-12-16T08:30:00Z",
+      "qualifies": false,
+      "sourceUrl": "https://www.riksbank.se/en-gb/press-and-published/calendar/calendar-2026/?month=12"
+    },
+    {
+      "id": "mas-cpi-2026-11",
+      "currency": "SGD",
+      "series": "consumer-prices",
+      "date": "2026-12-23",
+      "title": "Singapore consumer price index",
+      "status": "tentative",
+      "timestamp": null,
+      "qualifies": false,
+      "sourceUrl": "https://www.mas.gov.sg/monetary-policy/advance-release-calendar"
+    },
+    {
+      "id": "tcmb-decision-2026-12-10",
+      "currency": "TRY",
+      "series": "rate-decision",
+      "date": "2026-12-10",
+      "title": "Central Bank of the Republic of Türkiye rate decision",
+      "status": "scheduled",
+      "timestamp": "2026-12-10T11:00:00Z",
+      "qualifies": false,
+      "sourceUrl": "https://tcmb.gov.tr/wps/wcm/connect/EN/TCMB%2BEN/Bottom%2BMenu/Other/RSS/Press%2BReleases"
+    },
+    {
+      "id": "statssa-cpi-2026-11",
+      "currency": "ZAR",
+      "series": "consumer-prices",
+      "date": "2026-12-15",
+      "title": "South Africa consumer price index",
+      "status": "scheduled",
+      "timestamp": "2026-12-15T08:00:00Z",
+      "qualifies": false,
+      "sourceUrl": "https://www.statssa.gov.za/?page_id=1874"
+    }
+  ]
+}

@@ -76,7 +76,7 @@ function parseIcsDate(value, tzid) {
   return easternToUtc(year, month, day, hour, minute, second || 0);
 }
 
-function parseBlsIcs(text, { fromMs, toMs }) {
+function parseBlsIcs(text, { fromMs, toMs, includeCancellations = false }) {
   if (typeof text !== 'string' || !text.includes('BEGIN:VCALENDAR') ||
       !text.includes('BEGIN:VEVENT') || text.length > 4_000_000) {
     throw new Error('BLS calendar is invalid or too large');
@@ -100,6 +100,7 @@ function parseBlsIcs(text, { fromMs, toMs }) {
       id: 'bls:' + match.label + ':' + time.slice(0, 10),
       timestamp: time, currency: 'USD', impact: 'high', title: summary.trim(),
       country: 'United States', category: 'macro', provider: 'bls',
+      ...(includeCancellations && /^STATUS:CANCELLED\s*$/mi.test(item) && { cancelled: true }),
     });
   }
   return events;

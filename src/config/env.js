@@ -35,6 +35,8 @@ const schema = z.object({
   INSTANT_STAGING_ACTIVATION_ENABLED: booleanFromEnv.default(false),
   INSTANT_LIVE_ENABLED: booleanFromEnv.default(false),
   INSTANT_CALENDAR_VALIDATED: booleanFromEnv.default(false),
+  INSTANT_COMBINED_CALENDAR_ENABLED: booleanFromEnv.default(false),
+  INSTANT_OFFICIAL_CALENDAR_PATH: z.string().trim().min(1).optional(),
   ACG_DEPLOYMENT_ENV: z.enum(['production', 'staging']).optional(),
   TRADING_PERMISSION_SHADOW_ENABLED: booleanFromEnv.default(true),
   NEWS_TRADING_ENFORCEMENT: booleanFromEnv.default(false),
@@ -251,6 +253,8 @@ const env = Object.freeze({
   instantStagedProvisioningEnabled: raw.INSTANT_STAGED_PROVISIONING_ENABLED,
   instantLocalActivationEnabled: raw.INSTANT_LOCAL_ACTIVATION_ENABLED && raw.NODE_ENV !== 'production',
   instantCalendarValidated: raw.INSTANT_CALENDAR_VALIDATED,
+  instantCombinedCalendarEnabled: raw.INSTANT_COMBINED_CALENDAR_ENABLED,
+  instantOfficialCalendarPath: raw.INSTANT_OFFICIAL_CALENDAR_PATH || null,
   instantStagingActivationEnabled: raw.INSTANT_STAGING_ACTIVATION_ENABLED && raw.ACG_DEPLOYMENT_ENV === 'staging',
   instantLiveEnabled: raw.INSTANT_LIVE_ENABLED && raw.ACG_DEPLOYMENT_ENV === 'production'
     && isLoopbackMongo(selectedMongoUri),

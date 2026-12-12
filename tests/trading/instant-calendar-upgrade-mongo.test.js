@@ -156,4 +156,47 @@ test('Instant calendar upgrade and publication continuity on a Mongo replica', {
     assert.equal(acrossOutage.status, 'REVIEW');
     assert.ok(acrossOutage.reviewReasons.includes('CALENDAR_COVERAGE_INCOMPLETE'));
   });
+
+  await t.test('a combined feed can supply evidence only after a complete publication commits', async () => {
+    let clock = epoch;
+    let ready = false;
+    const event = normalizeInstantCalendarEvent({
+      id: 'official:rate', title: 'Norges Bank rate decision', impact: 'high', currency: 'NOK',
+      timestamp: at(8 * minute).toISOString(),
+    });
+    const source = {
+      key: 'instant-combined-test', ttlMs: minute,
+      async load() {
+        return {
+          ready, events: [event], coverageFrom: at(-minute), coverageTo: at(60 * minute),
+          verification: { uncoveredCurrencies: ready ? [] : ['NOK'] },
+        };
+      },
+    };
+    const calendar = new NewsCalendarSnapshotService({
+      config: { calendarProvider: 'financecalendar', newsCalendarHttpTimeoutMs: 2000, newsCalendarStaleMaxMs: 15 * minute },
+      calendarSource: source, publicationModel: NewsCalendarPublication, instantCalendarValidated: true, now: () => clock,
+    });
+    const dashboard = createInstantDashboardCalendar({ feedKey: source.key, validated: true, now: () => clock });
+    const query = { from: '2026-10-02', to: '2026-10-02' };
+    await calendar.tick();
+    assert.equal(calendar.read().dataStatus, 'PENDING_VALIDATION');
+    assert.equal((await dashboard(query)).dataStatus, 'PENDING_VALIDATION');
+    const first = await NewsCalendarPublication.findOne({ feedKey: source.key }).lean();
+    assert.equal(first.dataStatus, 'PENDING_VALIDATION');
+
+    ready = true;
+    clock += 45000;
+    await calendar.tick();
+    const displayed = await dashboard(query);
+    assert.equal(displayed.dataStatus, 'LIVE');
+    assert.deepEqual(displayed.events[0].symbols, ['USDNOK']);
+    const readCoverage = createInstantPublicationCoverage({ feedKey: source.key, relevanceVersion: INSTANT_RELEVANCE_VERSION });
+    const { references } = await readCoverage({
+      deal: { symbol: 'USDNOK', openedAt: at(10000), closedAt: at(20000) }, evaluatedAt: at(50000),
+    });
+    assert.deepEqual(references.map(ref => [ref.snapshotVersion, ref.dataStatus]), [
+      [first._id, 'PENDING_VALIDATION'], [displayed.snapshotVersion, 'FRESH'],
+    ]);
+  });
 });

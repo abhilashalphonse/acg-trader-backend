@@ -10,16 +10,16 @@ const REFRESH_POLL_MS = 15000;
 
 class NewsCalendarSnapshotService {
   constructor({ config, normalizeEvent, snapshotModel = NewsCalendarSnapshot, stateModel = NewsCalendarState,
-    publicationModel = null, instantCalendarValidated = false, runTransaction = runMongoTransaction,
+    publicationModel = null, instantCalendarValidated = false, calendarSource = null, runTransaction = runMongoTransaction,
     fetchImpl = globalThis.fetch, now = Date.now, logger = null }) {
     Object.assign(this, {
-      config, normalizeEvent, snapshotModel, stateModel, publicationModel, instantCalendarValidated,
+      config, normalizeEvent, snapshotModel, stateModel, publicationModel, instantCalendarValidated, calendarSource,
       runTransaction, fetch: fetchImpl, now, logger,
     });
     this.owner = crypto.randomUUID();
     // Separate immutable snapshot pointers prevent old commercial-feed data from
     // being mistaken for new free-feed evidence.
-    this.key = config.calendarProvider === 'showmytrades' ? 'showmytrades-high-impact' : KEY;
+    this.key = calendarSource?.key || (config.calendarProvider === 'showmytrades' ? 'showmytrades-high-impact' : KEY);
     this.snapshot = null;
     this.inFlight = null;
     this.timer = null;
@@ -35,7 +35,8 @@ class NewsCalendarSnapshotService {
     let dataStatus = !covered ? 'EXPIRED' : age <= ttl ? 'FRESH'
       : age <= this.config.newsCalendarStaleMaxMs ? 'VALID_GRACE' : 'EXPIRED';
     // A candidate free feed cannot become authoritative simply by being enabled.
-    if (this.config.calendarProvider === 'showmytrades' && !this.config.freeCalendarValidated &&
+    if ((this.calendarSource ? !this.instantCalendarValidated || !snapshot.verification?.ready
+      : this.config.calendarProvider === 'showmytrades' && !this.config.freeCalendarValidated) &&
       ['FRESH', 'VALID_GRACE'].includes(dataStatus)) dataStatus = 'PENDING_VALIDATION';
     return { events: snapshot.events, dataStatus, snapshotVersion: snapshot._id,
       fetchedAt: new Date(snapshot.fetchedAt).toISOString(), coverageFrom: new Date(snapshot.coverageFrom).toISOString(), coverageTo: new Date(snapshot.coverageTo).toISOString(), lastRefreshError: this.lastError,
@@ -72,6 +73,7 @@ class NewsCalendarSnapshotService {
   }
 
   #freshnessTtl() {
+    if (this.calendarSource) return this.calendarSource.ttlMs;
     return this.config.calendarProvider === 'showmytrades'
       ? Math.max(900000, this.config.newsCalendarCacheTtlMs) : this.config.newsCalendarCacheTtlMs;
   }
@@ -80,7 +82,7 @@ class NewsCalendarSnapshotService {
     if (!this.publicationModel) return new Date(publishedAt + ttl);
     // Leave time for the polling cadence, provider requests and the database
     // commit. Keep the existing freshness deadline and bound refresh frequency.
-    const providerRequests = this.config.calendarProvider === 'showmytrades' ? 2 : 1;
+    const providerRequests = this.calendarSource || this.config.calendarProvider === 'showmytrades' ? 2 : 1;
     const lead = Math.min(Math.floor(ttl / 2),
       2 * REFRESH_POLL_MS + providerRequests * this.config.newsCalendarHttpTimeoutMs);
     return new Date(Math.max(publishedAt, freshUntil - lead));
@@ -115,7 +117,8 @@ class NewsCalendarSnapshotService {
             _id: snapshot._id, feedKey: this.key, generation: claim.generation, publishedAt,
             freshUntil: new Date(freshUntil),
             dataStatus: this.instantCalendarValidated
-              && (this.config.calendarProvider !== 'showmytrades' || this.config.freeCalendarValidated)
+              && (this.calendarSource ? snapshot.verification?.ready
+                : this.config.calendarProvider !== 'showmytrades' || this.config.freeCalendarValidated)
               ? 'FRESH' : 'PENDING_VALIDATION',
           }], { session });
         }
@@ -140,6 +143,16 @@ class NewsCalendarSnapshotService {
   }
 
   async #fetchSnapshot(nowMs) {
+    if (this.calendarSource) {
+      const { events, coverageFrom, coverageTo, ready, verification } = await this.calendarSource.load({
+        now: nowMs, previous: this.snapshot,
+      });
+      return {
+        _id: crypto.randomUUID(), provider: this.key, events, coverageFrom, coverageTo,
+        fetchedAt: new Date(this.now()), checksum: crypto.createHash('sha256').update(JSON.stringify(events)).digest('hex'),
+        verification: { ...verification, ready },
+      };
+    }
     if (this.config.calendarProvider === 'showmytrades') return this.#fetchFreeSnapshot(nowMs);
     const from = new Date(nowMs - DAY).toISOString().slice(0, 10);
     const to = new Date(nowMs + DAY).toISOString().slice(0, 10);

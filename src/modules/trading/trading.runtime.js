@@ -40,6 +40,7 @@ const {
   createInstantDashboardCalendar, launchCurrencies, INSTANT_RELEVANCE_VERSION,
 } = require('./instant-news-publication');
 const { SHOW_MY_TRADES_CURRENCIES } = require('./free-calendar-sources');
+const { createInstantCombinedCalendar } = require('./instant-combined-calendar');
 const { normalizeCalendarEvent } = require('./trading-permission-policy.service');
 const { WeekendHoldingEngine } = require('./weekend-holding.engine');
 const { WeekendActionService } = require('./weekend-action.service');
@@ -71,25 +72,38 @@ function createTradingRuntime({ marketRuntime }) {
   });
   const postFillRiskService = new PostFillRiskService({ platformEventRelay });
   const instantSettlementEnabled = env.instantStagingActivationEnabled || env.instantLiveEnabled;
+  const useCombinedCalendar = instantSettlementEnabled && env.instantCombinedCalendarEnabled;
   const instantCalendarValidated = env.instantCalendarValidated
-    && (env.tradingPermissions.calendarProvider !== 'showmytrades'
+    && (useCombinedCalendar || env.tradingPermissions.calendarProvider !== 'showmytrades'
       || (env.tradingPermissions.freeCalendarValidated
         && launchCurrencies.every(currency => SHOW_MY_TRADES_CURRENCIES.includes(currency))));
   const calendarSnapshots = new NewsCalendarSnapshotService({
     config: env.tradingPermissions,
-    normalizeEvent: instantSettlementEnabled ? normalizeInstantCalendarEvent : normalizeCalendarEvent,
-    publicationModel: instantSettlementEnabled ? NewsCalendarPublication : null,
+    normalizeEvent: instantSettlementEnabled && !useCombinedCalendar ? normalizeInstantCalendarEvent : normalizeCalendarEvent,
+    publicationModel: instantSettlementEnabled && !useCombinedCalendar ? NewsCalendarPublication : null,
     instantCalendarValidated,
     logger,
   });
+  const instantCalendarSnapshots = useCombinedCalendar ? new NewsCalendarSnapshotService({
+    config: env.tradingPermissions,
+    publicationModel: NewsCalendarPublication,
+    instantCalendarValidated,
+    calendarSource: createInstantCombinedCalendar({
+      officialSchedulePath: env.instantOfficialCalendarPath,
+      timeoutMs: env.tradingPermissions.newsCalendarHttpTimeoutMs,
+      showMyTradesCalendarUrl: env.tradingPermissions.showMyTradesCalendarUrl,
+      blsReleaseCalendarUrl: env.tradingPermissions.blsReleaseCalendarUrl,
+    }),
+    logger,
+  }) : calendarSnapshots;
   const instantNewsEvidence = instantSettlementEnabled ? new InstantNewsEvidenceReader({
     readCoverage: createInstantPublicationCoverage({
-      feedKey: calendarSnapshots.key, relevanceVersion: INSTANT_RELEVANCE_VERSION, validated: instantCalendarValidated,
+      feedKey: instantCalendarSnapshots.key, relevanceVersion: INSTANT_RELEVANCE_VERSION, validated: instantCalendarValidated,
     }),
     resolveEventRelevance: resolveStagingEventRelevance,
   }) : null;
   const instantDashboardCalendar = instantSettlementEnabled
-    ? createInstantDashboardCalendar({ feedKey: calendarSnapshots.key, validated: instantCalendarValidated }) : null;
+    ? createInstantDashboardCalendar({ feedKey: instantCalendarSnapshots.key, validated: instantCalendarValidated }) : null;
   const instantSettlement = instantNewsEvidence ? createInstantSettlementTransport({
     checkpointService: new InstantSettlementCheckpointService({
       readFinancialEvidence: createInstantFinancialEvidenceReader({ newsEvidence: instantNewsEvidence }),
@@ -157,6 +171,7 @@ function createTradingRuntime({ marketRuntime }) {
       await instantSettlement?.start();
       policyMetricsService.start();
       await calendarSnapshots.start();
+      if (useCombinedCalendar) await instantCalendarSnapshots.start();
       await valuationEngine.start();
       riskDayEngine.start();
       await challengeRiskEngine.start();
@@ -176,6 +191,7 @@ function createTradingRuntime({ marketRuntime }) {
     } catch (error) {
       await stateSynchronizer.stop();
       await calendarSnapshots.stop();
+      if (useCombinedCalendar) await instantCalendarSnapshots.stop();
       reconciliationService.stopPeriodic();
       await trailingStopEngine.stop().catch(() => undefined);
       weekendHoldingEngine.stop();
@@ -198,6 +214,7 @@ function createTradingRuntime({ marketRuntime }) {
   async function stop() {
     await stateSynchronizer.stop();
     await calendarSnapshots.stop();
+    if (useCombinedCalendar) await instantCalendarSnapshots.stop();
     reconciliationService.stopPeriodic();
 
     // Stop event-driven producers first and wait for their current work.
