@@ -27,6 +27,7 @@ const SERIES = Object.freeze({
   gdp: /gross domestic product|\bgdp\b/i,
 });
 const EXACT_TIME = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{3})?Z$/;
+const OFFICIAL_QUALIFYING_SERIES = new Set(['rate-decision', 'consumer-prices']);
 const CURRENCY = code => code === 'CNH' ? 'CNY' : code;
 
 function utc(value) {
@@ -59,13 +60,15 @@ function normalizeOfficialSchedule(payload, nowMs) {
       || !launchCurrencies.includes(currency) || !Object.hasOwn(SERIES, series) || typeof title !== 'string'
       || !title.trim() || title.length > 150 || !Number.isFinite(day)
       || !['scheduled', 'tentative', 'cancelled'].includes(status)
-      || ((status === 'scheduled' || timestamp != null) && (!Number.isFinite(at) || timestamp.slice(0, 10) !== date))
-      || typeof event.qualifies !== 'boolean') throw new Error('Invalid official calendar release');
+      || ((status === 'scheduled' || timestamp != null) && (!Number.isFinite(at) || timestamp.slice(0, 10) !== date))) {
+      throw new Error('Invalid official calendar release');
+    }
     eventIds.add(id);
     return {
       id: 'official:' + id, currency, series, date, title: title.trim(), status,
       timestamp: Number.isFinite(at) ? new Date(at).toISOString() : null,
-      qualifies: event.qualifies, sourceUrl: officialUrl(currency, event.sourceUrl),
+      qualifies: status === 'scheduled' && OFFICIAL_QUALIFYING_SERIES.has(series),
+      sourceUrl: officialUrl(currency, event.sourceUrl),
     };
   });
   const coverage = new Map();
@@ -141,7 +144,7 @@ function combineInstantEvents({ freeEvents, officialEvents, previousEvents, from
       continue;
     }
     if (row.status !== 'scheduled'
-      || matching.some(event => event.timestamp && utc(event.timestamp) !== utc(row.timestamp))) disputes.push(row.id);
+      || matching.some(event => event.impact === 'HIGH' && event.timestamp && utc(event.timestamp) !== utc(row.timestamp))) disputes.push(row.id);
     if (cancelled.has(row.id)) disputes.push(row.id);
     const requiresImpactReview = !row.qualifies && !matching.some(event => event.impact === 'HIGH');
     if (requiresImpactReview) disputes.push(row.id);
@@ -226,7 +229,7 @@ function createInstantCombinedCalendar({ officialSchedulePath, fetchImpl = globa
         if (recorded && (live.timestamp !== recorded.timestamp || recorded.status !== 'scheduled')) {
           officialDisputes.push(live.id);
         }
-        reviewedEvents.set(live.id, { ...live, qualifies: recorded?.qualifies === true });
+        reviewedEvents.set(live.id, { ...live, qualifies: true });
       }
       const officialEvents = [...reviewedEvents.values(), ...(bls.value ?? []).map(row => ({
         ...row, series: Object.keys(SERIES).find(series => SERIES[series].test(row.title)),

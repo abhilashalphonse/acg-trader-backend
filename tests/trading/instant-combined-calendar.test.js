@@ -35,6 +35,8 @@ test('the official benchmark includes events for every currency missing from Sho
   assert.equal(record.coverage.size, 0);
   assert.equal(record.events.find(event => event.currency === 'SGD').timestamp, null);
   assert.equal(record.events.find(event => event.currency === 'JPY').timestamp, null);
+  assert.equal(record.events.find(event => event.currency === 'NOK').qualifies, true);
+  assert.equal(record.events.find(event => event.currency === 'JPY').qualifies, false);
   assert.throws(() => normalizeOfficialSchedule({
     ...officialSample, events: [{ ...officialSample.events[0], sourceUrl: 'https://cnb.cz.example.com/' }],
   }, now), /publisher/);
@@ -56,7 +58,9 @@ test('an exact reviewed release replaces its free-feed duplicate and retains pro
 });
 
 test('time conflicts, date-only events and missing upcoming entries cannot certify a combined publication', () => {
-  const conflict = merge({ freeEvents: [{ ...biquote, timestamp: date + 'T10:00:00Z' }], officialEvents: [official] });
+  const conflict = merge({
+    freeEvents: [{ ...biquote, impact: 'HIGH', timestamp: date + 'T10:00:00Z' }], officialEvents: [official],
+  });
   assert.deepEqual(conflict.disputes, [official.id]);
   assert.equal(conflict.events.length, 1);
   assert.equal(conflict.events[0].timestamp, official.timestamp);

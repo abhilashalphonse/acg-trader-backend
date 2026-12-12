@@ -11,7 +11,6 @@
       "title": "Bank of Japan monetary policy statement",
       "status": "tentative",
       "timestamp": null,
-      "qualifies": false,
       "sourceUrl": "https://www.boj.or.jp/en/about/calendar/index.htm"
     },
     {
@@ -22,7 +21,6 @@
       "title": "Czech National Bank rate decision",
       "status": "scheduled",
       "timestamp": "2026-12-17T13:30:00Z",
-      "qualifies": false,
       "sourceUrl": "https://www.cnb.cz/en/cnb-news/news/Dates-of-the-CNB-Boards-meetings-in-2026-00001"
     },
     {
@@ -33,7 +31,6 @@
       "title": "Denmark consumer price index",
       "status": "scheduled",
       "timestamp": "2026-12-10T07:00:00Z",
-      "qualifies": false,
       "sourceUrl": "https://www.dst.dk/en/Statistik/planlagte"
     },
     {
@@ -44,7 +41,6 @@
       "title": "Hungary consumer price index",
       "status": "scheduled",
       "timestamp": "2026-12-08T07:30:00Z",
-      "qualifies": false,
       "sourceUrl": "https://www.ksh.hu/gyorstajekoztatok/far/far2611.html"
     },
     {
@@ -55,7 +51,6 @@
       "title": "Magyar Nemzeti Bank rate decision",
       "status": "tentative",
       "timestamp": null,
-      "qualifies": false,
       "sourceUrl": "https://www.mnb.hu/en/monetary-policy/the-monetary-council"
     },
     {
@@ -66,7 +61,6 @@
       "title": "Banco de México rate decision",
       "status": "scheduled",
       "timestamp": "2026-12-17T19:00:00Z",
-      "qualifies": false,
       "sourceUrl": "https://www.banxico.org.mx/politica-monetaria/d/%7B3B4BDA5B-E7E8-E414-2066-DA0CB3F7C36F%7D.pdf"
     },
     {
@@ -77,7 +71,6 @@
       "title": "Norges Bank rate decision",
       "status": "scheduled",
       "timestamp": "2026-12-17T09:00:00Z",
-      "qualifies": false,
       "sourceUrl": "https://www.norges-bank.no/en/news-events/calendar/policy-rate-decisions/26-12-17/"
     },
     {
@@ -88,7 +81,6 @@
       "title": "Riksbank rate decision",
       "status": "scheduled",
       "timestamp": "2026-12-16T08:30:00Z",
-      "qualifies": false,
       "sourceUrl": "https://www.riksbank.se/en-gb/press-and-published/calendar/calendar-2026/?month=12"
     },
     {
@@ -99,7 +91,6 @@
       "title": "Singapore consumer price index",
       "status": "tentative",
       "timestamp": null,
-      "qualifies": false,
       "sourceUrl": "https://www.mas.gov.sg/monetary-policy/advance-release-calendar"
     },
     {
@@ -110,7 +101,6 @@
       "title": "Central Bank of the Republic of Türkiye rate decision",
       "status": "scheduled",
       "timestamp": "2026-12-10T11:00:00Z",
-      "qualifies": false,
       "sourceUrl": "https://tcmb.gov.tr/wps/wcm/connect/EN/TCMB%2BEN/Bottom%2BMenu/Other/RSS/Press%2BReleases"
     },
     {
@@ -121,7 +111,6 @@
       "title": "South Africa consumer price index",
       "status": "scheduled",
       "timestamp": "2026-12-15T08:00:00Z",
-      "qualifies": false,
       "sourceUrl": "https://www.statssa.gov.za/?page_id=1874"
     }
   ]
