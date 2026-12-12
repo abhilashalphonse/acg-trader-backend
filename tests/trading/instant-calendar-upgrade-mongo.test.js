@@ -107,6 +107,7 @@ test('Instant calendar upgrade and publication continuity on a Mongo replica', {
     assert.equal(displayed.dataStatus, 'LIVE');
     assert.equal(displayed.partialCoverage, true);
     assert.equal(displayed.snapshotVersion, rows.at(-1)._id);
+    assert.deepEqual(displayed.freshUntil, rows.at(-1).freshUntil);
     assert.deepEqual(displayed.events.map(({ id, currency, symbols }) => ({ id, currency, symbols })), [
       { id: 'release-1', currency: 'CZK', symbols: ['EURCZK', 'USDCZK'] },
     ]);

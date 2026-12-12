@@ -89,7 +89,7 @@ function createInstantDashboardCalendar({ feedKey, validated, now = Date.now,
     }).sort((a, b) => Date.parse(a.timestamp) - Date.parse(b.timestamp));
     return {
       ...result, dataStatus: 'LIVE', events, snapshotVersion: snapshot._id, fetchedAt: snapshot.fetchedAt,
-      provider: snapshot.provider, unresolvedEvents,
+      freshUntil: publication.freshUntil, provider: snapshot.provider, unresolvedEvents,
       coverageFrom: snapshot.coverageFrom, coverageTo: snapshot.coverageTo,
       partialCoverage: fromMs < coverageFrom || requestedEnd > coverageTo,
     };
