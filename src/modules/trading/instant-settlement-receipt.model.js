@@ -33,6 +33,7 @@ const schema = new Schema({
   newsAdjustment: money,
   newsBatchId: { type: String, default: null, immutable: true },
   newsEvidenceDealIds: { type: [String], default: undefined, immutable: true },
+  newsCostEvidenceDigest: { type: String, match: /^[a-f0-9]{64}$/, immutable: true },
   balanceBefore: money,
   balanceAfter: money,
   dailyStartEquityBefore: money,

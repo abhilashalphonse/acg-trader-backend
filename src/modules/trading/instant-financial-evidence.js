@@ -6,6 +6,7 @@ const { addDecimal, compareDecimal, divideDecimal, multiplyDecimal, ROUNDING, su
 const { AccountLedger } = require('./account-ledger.model');
 const { Deal } = require('./deal.model');
 const { InstantSettlementReceipt } = require('./instant-settlement-receipt.model');
+const { OPEN_TYPES, attributeInstantTradingCosts, instantNewsCostDigest } = require('./instant-news-costs');
 const { readInstantRisk } = require('./instant-risk-policy');
 
 function review(message) {
@@ -20,8 +21,11 @@ function moneyEqual(left, right) {
   return compareDecimal(left, right) === 0;
 }
 
-const OPEN_TYPES = new Set(['OPEN', 'REVERSE_OPEN']);
 const COST_TYPES = new Set(['COMMISSION', 'SWAP']);
+
+function newsAdjustment(news) {
+  return compareDecimal(news, '0') > 0 ? divideDecimal(news, '2', { scale: 2, rounding: ROUNDING.HALF_UP }) : '0';
+}
 
 async function calculateInstantFinancialEvidence({ account, ledger, deals, priorReceipts, classifyDeal }) {
   const opening = ledger.filter(entry => entry.type === 'DEPOSIT');
@@ -31,20 +35,15 @@ async function calculateInstantFinancialEvidence({ account, ledger, deals, prior
     || ledger.some(entry => entry.currency !== 'USD')) throw review('Instant opening balance or ledger currency could not be verified.');
 
   const closeDeals = new Map(deals.filter(deal => !OPEN_TYPES.has(deal.type)).map(deal => [deal.dealId, deal]));
-  const allDeals = new Map(deals.map(deal => [deal.dealId, deal]));
+  const openingDeals = new Map(deals.filter(deal => OPEN_TYPES.has(deal.type)).map(deal => [deal.dealId, deal]));
   const realized = new Map();
-  const directCloseCosts = new Map();
-  const unallocatedCosts = [];
+  const costEntries = [];
   for (const entry of ledger) {
     if (entry.type === 'DEPOSIT') continue;
     if (entry.type === 'REALIZED_PNL' && entry.referenceType === 'DEAL' && closeDeals.has(entry.referenceId) && !realized.has(entry.referenceId)) {
       realized.set(entry.referenceId, entry.amount);
-    } else if (COST_TYPES.has(entry.type) && compareDecimal(entry.amount, '0') <= 0) {
-      if (entry.type === 'COMMISSION' && entry.referenceType === 'DEAL' && closeDeals.has(entry.referenceId)) {
-        directCloseCosts.set(entry.referenceId, addDecimal(directCloseCosts.get(entry.referenceId) ?? '0', entry.amount));
-      } else if (!moneyEqual(entry.amount, '0')) {
-        unallocatedCosts.push(entry);
-      }
+    } else if (COST_TYPES.has(entry.type) && (entry.type === 'SWAP' || compareDecimal(entry.amount, '0') <= 0)) {
+      if (!moneyEqual(entry.amount, '0')) costEntries.push(entry);
     } else if ((entry.type === 'WITHDRAWAL' && entry.reason === 'INSTANT_GROSS_REWARD_DISTRIBUTION')
       || (entry.type === 'ADJUSTMENT' && entry.reason === 'INSTANT_NEWS_ADJUSTMENT')) {
       const expected = priorReceipts.find(receipt =>
@@ -71,28 +70,47 @@ async function calculateInstantFinancialEvidence({ account, ledger, deals, prior
     throw review('Prior Instant settlement evidence is incomplete.');
   }
 
-  const consumed = new Set(priorReceipts.flatMap(receipt => receipt.newsEvidenceDealIds ?? []));
+  const priorDealIds = priorReceipts.flatMap(receipt => receipt.newsEvidenceDealIds ?? []);
+  const consumed = new Set(priorDealIds);
+  if (consumed.size !== priorDealIds.length || priorDealIds.some(id => !closeDeals.has(id))) {
+    throw review('A prior Instant news batch has conflicting close evidence.');
+  }
+  const costDealIds = new Set(costEntries.filter(entry => entry.referenceType === 'DEAL').map(entry => entry.referenceId));
+  const costPositionIds = new Set(costEntries.filter(entry => entry.referenceType === 'POSITION').map(entry => entry.referenceId));
+  for (const [openingId, deal] of openingDeals) {
+    if (deal.positionId && (costDealIds.has(openingId) || !moneyEqual(deal.commission ?? '0', '0')
+      || !moneyEqual(deal.swap ?? '0', '0'))) costPositionIds.add(String(deal.positionId));
+  }
   const evidenceDealIds = [];
-  for (const [dealId] of closeDeals) {
-    if (consumed.has(dealId) || (!realized.has(dealId) && !directCloseCosts.has(dealId))) continue;
+  for (const [dealId, deal] of closeDeals) {
+    if (consumed.has(dealId)) continue;
+    if (!realized.has(dealId) && !costDealIds.has(dealId) && !costPositionIds.has(String(deal.positionId))
+      && moneyEqual(deal.commission ?? '0', '0') && moneyEqual(deal.swap ?? '0', '0')) continue;
     const evidence = await classifyDeal(dealId);
     if (evidence?.status === 'QUALIFYING') evidenceDealIds.push(dealId);
     else if (evidence?.status !== 'NON_QUALIFYING') throw review('An Instant close has incomplete news evidence.');
   }
   evidenceDealIds.sort();
 
-  // The balance already includes all costs. Attribute a direct close commission
-  // once to its own news deal. Shared or unknown costs need a separate policy.
-  const qualifyingPositions = new Set(evidenceDealIds.map(id => String(closeDeals.get(id).positionId || '')));
-  if (evidenceDealIds.length && unallocatedCosts.some(entry => {
-    const positionId = entry.referenceType === 'DEAL' ? allDeals.get(entry.referenceId)?.positionId : null;
-    return !positionId || qualifyingPositions.has('') || qualifyingPositions.has(String(positionId));
-  })) {
-    throw review('Trading costs on this account require news batch attribution review.');
+  const allocations = attributeInstantTradingCosts({ deals, costEntries, trackedCloseIds: new Set([...consumed, ...evidenceDealIds]) });
+  function netNews(ids) {
+    return sum(ids.map(id => {
+      const costs = allocations.get(id) ?? [];
+      return addDecimal(realized.get(id) ?? '0', sum(costs.map(cost => cost.amount)));
+    }));
   }
-  const news = sum(evidenceDealIds.map(id => addDecimal(realized.get(id) ?? '0', directCloseCosts.get(id) ?? '0')));
-  const adjustment = compareDecimal(news, '0') > 0
-    ? divideDecimal(news, '2', { scale: 2, rounding: ROUNDING.HALF_UP }) : '0';
+  for (const receipt of priorReceipts) {
+    const ids = receipt.newsEvidenceDealIds ?? [];
+    if (!ids.length) continue;
+    const sameCosts = receipt.newsCostEvidenceDigest
+      ? instantNewsCostDigest(ids, allocations) === receipt.newsCostEvidenceDigest
+      : ids.every(id => (allocations.get(id) ?? []).every(cost => cost.kind === 'CLOSE_COMMISSION'));
+    if (!sameCosts || !moneyEqual(newsAdjustment(netNews(ids)), receipt.newsAdjustment)) {
+      throw review('Trading costs on a settled news batch changed and require reconciliation.');
+    }
+  }
+  const news = netNews(evidenceDealIds);
+  const adjustment = newsAdjustment(news);
   const eligibleCents = divideDecimal(
     multiplyDecimal(subtractDecimal(net, adjustment), '100'), '1',
     { scale: 0, rounding: ROUNDING.FLOOR },
@@ -105,6 +123,7 @@ async function calculateInstantFinancialEvidence({ account, ledger, deals, prior
     newsBatchId: evidenceDealIds.length
       ? 'instant-news:' + createHash('sha256').update(JSON.stringify(evidenceDealIds)).digest('hex') : null,
     newsEvidenceDealIds: evidenceDealIds,
+    ...(evidenceDealIds.length && { newsCostEvidenceDigest: instantNewsCostDigest(evidenceDealIds, allocations) }),
     postingScale: 18,
   };
 }
