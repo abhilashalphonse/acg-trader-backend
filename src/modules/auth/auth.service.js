@@ -783,6 +783,7 @@ function publicAccountGrant(account) {
     equity: decimalString(account?.state?.equity),
     riskDayKey: account.riskDayKey || null,
     fundedAccountId: metadata.fundedAccountId || null,
+    ...(metadata.commercialProduct === 'ACG_INSTANT' && { commercialProduct: metadata.commercialProduct }),
     phase: metadata.phase || metadata.challengePhase || null,
     challengeType: metadata.challengeType || null,
   };
