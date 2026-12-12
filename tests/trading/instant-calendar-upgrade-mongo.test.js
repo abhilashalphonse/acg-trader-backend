@@ -8,9 +8,10 @@ const { ensureCriticalIndexes } = require('../../src/config/indexes');
 const { verifyTransactionSupport } = require('../../src/config/database');
 const { NewsCalendarSnapshot, NewsCalendarPublication } = require('../../src/modules/trading/news-calendar-snapshot.model');
 const { NewsCalendarSnapshotService } = require('../../src/modules/trading/news-calendar-snapshot.service');
-const { createInstantPublicationCoverage } = require('../../src/modules/trading/instant-news-publication');
+const {
+  createInstantPublicationCoverage, resolveStagingEventRelevance, normalizeInstantCalendarEvent, INSTANT_RELEVANCE_VERSION,
+} = require('../../src/modules/trading/instant-news-publication');
 const { classifyInstantNewsEvidence } = require('../../src/modules/trading/instant-news-evidence');
-const { normalizeCalendarEvent } = require('../../src/modules/trading/trading-permission-policy.service');
 
 const uri = process.env.INSTANT_TRADER_RISK_TEST_MONGODB_URI;
 const minute = 60_000;
@@ -63,7 +64,7 @@ test('Instant calendar upgrade and publication continuity on a Mongo replica', {
     let clock = epoch;
     let upstreamAvailable = true;
     const event = {
-      id: 'release-1', title: 'US CPI', impact: 'high', currency: 'USD',
+      id: 'release-1', title: 'Czech rate decision', impact: 'high', currency: 'CZK',
       timestamp: at(12 * minute).toISOString(),
     };
     const calendar = new NewsCalendarSnapshotService({
@@ -74,7 +75,7 @@ test('Instant calendar upgrade and publication continuity on a Mongo replica', {
         newsCalendarStaleMaxMs: 15 * minute,
         newsCalendarHttpTimeoutMs: 8000,
       },
-      normalizeEvent: normalizeCalendarEvent,
+      normalizeEvent: normalizeInstantCalendarEvent,
       publicationModel: NewsCalendarPublication,
       now: () => clock,
       fetchImpl: async () => {
@@ -97,16 +98,18 @@ test('Instant calendar upgrade and publication continuity on a Mongo replica', {
       assert.ok(next.publishedAt < rows[index].freshUntil, 'replacement must be published before the preceding snapshot expires');
     }
 
-    const readCoverage = createInstantPublicationCoverage({ feedKey: calendar.key, relevanceVersion: 'fixture' });
-    async function classify(dealId, openOffset, closeOffset) {
+    const readCoverage = createInstantPublicationCoverage({ feedKey: calendar.key, relevanceVersion: INSTANT_RELEVANCE_VERSION });
+    async function classify(dealId, openOffset, closeOffset, symbol = 'EURCZK') {
       const deal = {
-        dealId, positionId: dealId + '-position', symbol: 'EURUSD',
+        dealId, positionId: dealId + '-position', symbol,
         openedAt: at(openOffset), closedAt: at(closeOffset),
       };
       const evaluatedAt = new Date(clock);
-      const { references } = await readCoverage({ deal, evaluatedAt });
+      const { references, relevanceVersion } = await readCoverage({ deal, evaluatedAt });
       const calendarSegments = await Promise.all(references.map(async ref => ({
-        ...ref, events: (await NewsCalendarSnapshot.findById(ref.snapshotVersion).lean()).events,
+        ...ref,
+        events: (await NewsCalendarSnapshot.findById(ref.snapshotVersion).lean()).events
+          .filter(event => resolveStagingEventRelevance({ symbol, event, relevanceVersion })),
       })));
       return classifyInstantNewsEvidence({ deal, evaluatedAt, calendarSegments });
     }
@@ -119,6 +122,7 @@ test('Instant calendar upgrade and publication continuity on a Mongo replica', {
     assert.equal(heldAcrossNews.matchedEvents[0].heldAcrossRelease, true);
     assert.equal(heldAcrossNews.matchedEvents[0].openedInWindow, false);
     assert.equal(heldAcrossNews.matchedEvents[0].closedInWindow, false);
+    assert.equal((await classify('unaffected', 6 * minute, 18 * minute, 'EURUSD')).status, 'NON_QUALIFYING');
 
     const lastHealthy = rows.at(-1);
     upstreamAvailable = false;

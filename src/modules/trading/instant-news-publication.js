@@ -4,16 +4,30 @@ const mongoose = require('mongoose');
 const { NewsCalendarPublication } = require('./news-calendar-snapshot.model');
 const { NEWS_WINDOW_MS } = require('./instant-news-evidence');
 const { ACG_INSTRUMENT_CATALOG } = require('../instruments/instrument-catalog');
-const { symbolAffectedByEvent } = require('./trading-permission-policy.service');
+const { isOilInventoryEvent, normalizeCalendarEvent } = require('./trading-permission-policy.service');
 
-const INSTANT_RELEVANCE_VERSION = 'ACG_FX_NEWS_RELEVANCE_V1';
+const INSTANT_RELEVANCE_VERSION = 'ACG_FX_NEWS_RELEVANCE_V2';
 const instruments = new Map(ACG_INSTRUMENT_CATALOG.map(spec => [spec.symbol, spec]));
+
+function newsCurrency(value) {
+  const code = String(value || '').trim().toUpperCase();
+  if (!/^[A-Z]{3}$/.test(code)) return null;
+  return code === 'CNH' ? 'CNY' : code;
+}
+
+function normalizeInstantCalendarEvent(raw) {
+  const event = normalizeCalendarEvent(raw);
+  if (!event) return null;
+  return { ...event, instantFxCurrency: newsCurrency(raw.currency) || event.currency };
+}
 
 function resolveStagingEventRelevance({ symbol, event, relevanceVersion }) {
   const instrument = instruments.get(symbol);
-  if (relevanceVersion !== INSTANT_RELEVANCE_VERSION || !instrument || instrument.assetClass !== 'FOREX'
-    || !event?.currency) return null;
-  return symbolAffectedByEvent(symbol, instrument, event);
+  if (relevanceVersion !== INSTANT_RELEVANCE_VERSION || instrument?.assetClass !== 'FOREX') return null;
+  const currency = newsCurrency(event?.instantFxCurrency || event?.currency);
+  if (!currency) return null;
+  if (isOilInventoryEvent(event)) return false;
+  return newsCurrency(instrument.baseCurrency) === currency || newsCurrency(instrument.quoteCurrency) === currency;
 }
 
 // Only intervals supported by a committed publication can become evidence.
@@ -59,5 +73,6 @@ function createInstantPublicationCoverage({ feedKey, relevanceVersion, model = N
 }
 
 module.exports = {
-  createInstantPublicationCoverage, publicationReferences, resolveStagingEventRelevance, INSTANT_RELEVANCE_VERSION,
+  createInstantPublicationCoverage, publicationReferences, resolveStagingEventRelevance,
+  normalizeInstantCalendarEvent, INSTANT_RELEVANCE_VERSION,
 };

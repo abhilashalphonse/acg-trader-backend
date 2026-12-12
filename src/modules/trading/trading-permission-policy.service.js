@@ -374,8 +374,7 @@ function symbolAffectedByEvent(symbol, instrument, event) {
   const normalized = normalizeSymbol(symbol);
   if (!normalized) return false;
 
-  const title = String(event?.title || '').toLowerCase();
-  if (/crude|petroleum|oil inventories|eia/.test(title)) return ['USOIL', 'UKOIL'].includes(normalized);
+  if (isOilInventoryEvent(event)) return ['USOIL', 'UKOIL'].includes(normalized);
 
   const currency = String(event?.currency || '').toUpperCase();
   if (!SUPPORTED_CURRENCIES.has(currency)) return false;
@@ -388,6 +387,10 @@ function symbolAffectedByEvent(symbol, instrument, event) {
   if (currency === 'USD' && normalized === 'XAUUSD') return true;
   if (currency === 'USD' && USD_INDEX_SYMBOLS.has(normalized)) return true;
   return false;
+}
+
+function isOilInventoryEvent(event) {
+  return /crude|petroleum|oil inventories|eia/.test(String(event?.title || '').toLowerCase());
 }
 
 function normalizeCalendarEvent(raw = {}) {
@@ -469,5 +472,6 @@ module.exports = {
   normalizeTradingPermissions,
   normalizeCalendarEvent,
   symbolAffectedByEvent,
+  isOilInventoryEvent,
   weekendStatus,
 };

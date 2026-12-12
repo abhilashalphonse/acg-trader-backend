@@ -35,7 +35,9 @@ const { InstantNewsEvidenceReader } = require('./instant-news-evidence.reader');
 const { createInstantFinancialEvidenceReader } = require('./instant-financial-evidence');
 const { InstantSettlementCheckpointService } = require('./instant-settlement-checkpoint.service');
 const { createInstantSettlementTransport } = require('./instant-settlement-transport');
-const { createInstantPublicationCoverage, resolveStagingEventRelevance, INSTANT_RELEVANCE_VERSION } = require('./instant-news-publication');
+const {
+  createInstantPublicationCoverage, resolveStagingEventRelevance, normalizeInstantCalendarEvent, INSTANT_RELEVANCE_VERSION,
+} = require('./instant-news-publication');
 const { normalizeCalendarEvent } = require('./trading-permission-policy.service');
 const { WeekendHoldingEngine } = require('./weekend-holding.engine');
 const { WeekendActionService } = require('./weekend-action.service');
@@ -69,7 +71,7 @@ function createTradingRuntime({ marketRuntime }) {
   const instantSettlementEnabled = env.instantStagingActivationEnabled || env.instantLiveEnabled;
   const calendarSnapshots = new NewsCalendarSnapshotService({
     config: env.tradingPermissions,
-    normalizeEvent: normalizeCalendarEvent,
+    normalizeEvent: instantSettlementEnabled ? normalizeInstantCalendarEvent : normalizeCalendarEvent,
     publicationModel: instantSettlementEnabled ? NewsCalendarPublication : null,
     logger,
   });
