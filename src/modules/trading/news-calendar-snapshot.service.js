@@ -6,6 +6,7 @@ const { runMongoTransaction } = require('./mongo-transaction');
 const { normalizeShowMyTrades, parseBlsIcs, combineVerifiedCalendar } = require('./free-calendar-sources');
 const DAY = 86400000;
 const KEY = 'financecalendar-high-impact';
+const REFRESH_POLL_MS = 15000;
 
 class NewsCalendarSnapshotService {
   constructor({ config, normalizeEvent, snapshotModel = NewsCalendarSnapshot, stateModel = NewsCalendarState,
@@ -26,8 +27,7 @@ class NewsCalendarSnapshotService {
     if (!snapshot) return { events: [], dataStatus: 'UNAVAILABLE', snapshotVersion: null, fetchedAt: null };
     const age = Math.max(0, nowMs - Date.parse(snapshot.fetchedAt));
     const covered = nowMs >= Date.parse(snapshot.coverageFrom) && nowMs < Date.parse(snapshot.coverageTo);
-    const ttl = this.config.calendarProvider === 'showmytrades'
-      ? Math.max(900000, this.config.newsCalendarCacheTtlMs) : this.config.newsCalendarCacheTtlMs;
+    const ttl = this.#freshnessTtl();
     let dataStatus = !covered ? 'EXPIRED' : age <= ttl ? 'FRESH'
       : age <= this.config.newsCalendarStaleMaxMs ? 'VALID_GRACE' : 'EXPIRED';
     // A candidate free feed cannot become authoritative simply by being enabled.
@@ -41,7 +41,7 @@ class NewsCalendarSnapshotService {
   async start() {
     await this.tick();
     if (!this.timer) {
-      this.timer = setInterval(() => { void this.tick(); }, 15000);
+      this.timer = setInterval(() => { void this.tick(); }, REFRESH_POLL_MS);
       this.timer.unref?.();
     }
   }
@@ -67,6 +67,21 @@ class NewsCalendarSnapshotService {
     if (snapshot) this.snapshot = Object.freeze({ ...snapshot, events: Object.freeze(snapshot.events) });
   }
 
+  #freshnessTtl() {
+    return this.config.calendarProvider === 'showmytrades'
+      ? Math.max(900000, this.config.newsCalendarCacheTtlMs) : this.config.newsCalendarCacheTtlMs;
+  }
+
+  #nextRefreshAt(publishedAt, freshUntil, ttl) {
+    if (!this.publicationModel) return new Date(publishedAt + ttl);
+    // Leave time for the polling cadence, provider requests and the database
+    // commit. Keep the existing freshness deadline and bound refresh frequency.
+    const providerRequests = this.config.calendarProvider === 'showmytrades' ? 2 : 1;
+    const lead = Math.min(Math.floor(ttl / 2),
+      2 * REFRESH_POLL_MS + providerRequests * this.config.newsCalendarHttpTimeoutMs);
+    return new Date(Math.max(publishedAt, freshUntil - lead));
+  }
+
   async #tick() {
     // The database pointer is also polled: a dropped process notification cannot strand an instance.
     await this.stateModel.updateOne({ _id: this.key }, { $setOnInsert: { generation: 0, leaseUntil: new Date(0), nextRefreshAt: new Date(0) } }, { upsert: true });
@@ -83,18 +98,18 @@ class NewsCalendarSnapshotService {
       await this.snapshotModel.create(snapshot);
       const publish = async session => {
         const publishedAt = new Date(this.now());
-        const ttl = this.config.calendarProvider === 'showmytrades'
-          ? Math.max(900000, this.config.newsCalendarCacheTtlMs) : this.config.newsCalendarCacheTtlMs;
+        const ttl = this.#freshnessTtl();
+        const freshUntil = Math.min(snapshot.coverageTo.getTime(), snapshot.fetchedAt.getTime() + ttl);
         const pointer = await this.stateModel.findOneAndUpdate({
           ...claim, leaseUntil: mongoose.trusted({ $gt: publishedAt }),
         }, { $set: {
           activeVersion: snapshot._id, leaseUntil: new Date(0), lastError: null,
-          nextRefreshAt: new Date(publishedAt.getTime() + ttl),
+          nextRefreshAt: this.#nextRefreshAt(publishedAt.getTime(), freshUntil, ttl),
         } }, { new: true, ...(session && { session }) }).lean();
         if (pointer && this.publicationModel) {
           await this.publicationModel.create([{
             _id: snapshot._id, feedKey: this.key, generation: claim.generation, publishedAt,
-            freshUntil: new Date(Math.min(snapshot.coverageTo.getTime(), snapshot.fetchedAt.getTime() + ttl)),
+            freshUntil: new Date(freshUntil),
             dataStatus: this.config.calendarProvider === 'showmytrades' && !this.config.freeCalendarValidated
               ? 'PENDING_VALIDATION' : 'FRESH',
           }], { session });

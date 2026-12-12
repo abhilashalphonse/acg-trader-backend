@@ -1,0 +1,136 @@
+'use strict';
+
+const assert = require('node:assert/strict');
+const { randomUUID } = require('node:crypto');
+const test = require('node:test');
+const mongoose = require('mongoose');
+const { ensureCriticalIndexes } = require('../../src/config/indexes');
+const { verifyTransactionSupport } = require('../../src/config/database');
+const { NewsCalendarSnapshot, NewsCalendarPublication } = require('../../src/modules/trading/news-calendar-snapshot.model');
+const { NewsCalendarSnapshotService } = require('../../src/modules/trading/news-calendar-snapshot.service');
+const { createInstantPublicationCoverage } = require('../../src/modules/trading/instant-news-publication');
+const { classifyInstantNewsEvidence } = require('../../src/modules/trading/instant-news-evidence');
+const { normalizeCalendarEvent } = require('../../src/modules/trading/trading-permission-policy.service');
+
+const uri = process.env.INSTANT_TRADER_RISK_TEST_MONGODB_URI;
+const minute = 60_000;
+const epoch = Date.parse('2026-10-02T12:00:00Z');
+const at = offset => new Date(epoch + offset);
+
+test('Instant calendar upgrade and publication continuity on a Mongo replica', { skip: !uri }, async t => {
+  const target = new URL(uri);
+  assert.equal(target.hostname, '127.0.0.1');
+  assert.equal(target.pathname, '/acg_instant_trader_risk_test');
+  assert.ok(target.searchParams.get('replicaSet'));
+  const dbName = 'acg_instant_calendar_' + randomUUID().replaceAll('-', '');
+  await mongoose.connect(uri, { dbName, autoIndex: false, serverSelectionTimeoutMS: 5000 });
+  t.after(async () => {
+    try { await mongoose.connection.dropDatabase(); }
+    finally { await mongoose.disconnect(); }
+  });
+  assert.equal(await verifyTransactionSupport(), true);
+
+  const collection = NewsCalendarPublication.collection;
+  const previousPublication = {
+    _id: 'legacy-publication',
+    feedKey: 'legacy-feed',
+    generation: 1,
+    publishedAt: at(0),
+    freshUntil: at(minute),
+    dataStatus: 'FRESH',
+  };
+
+  await t.test('startup adds both missing indexes on an existing publication collection', async () => {
+    await NewsCalendarPublication.create(previousPublication);
+    assert.deepEqual((await collection.indexes()).map(index => index.name), ['_id_']);
+
+    for (let attempt = 0; attempt < 2; attempt++) {
+      const prepared = await ensureCriticalIndexes();
+      assert.ok(prepared.includes('NewsCalendarPublication'));
+    }
+
+    const indexes = await collection.indexes();
+    const generation = indexes.find(index => index.name === 'feedKey_1_generation_1');
+    assert.deepEqual(Object.entries(generation.key), [['feedKey', 1], ['generation', 1]]);
+    assert.equal(generation.unique, true);
+    const coverage = indexes.find(index => index.name === 'feedKey_1_publishedAt_1_generation_1');
+    assert.deepEqual(Object.entries(coverage.key), [['feedKey', 1], ['publishedAt', 1], ['generation', 1]]);
+    assert.deepEqual(await collection.findOne({ _id: previousPublication._id }), previousPublication);
+    await assert.rejects(NewsCalendarPublication.create({ ...previousPublication, _id: 'duplicate-generation' }), { code: 11000 });
+  });
+
+  await t.test('real publications overlap across normal polling and leave outages in review', async () => {
+    let clock = epoch;
+    let upstreamAvailable = true;
+    const event = {
+      id: 'release-1', title: 'US CPI', impact: 'high', currency: 'USD',
+      timestamp: at(12 * minute).toISOString(),
+    };
+    const calendar = new NewsCalendarSnapshotService({
+      config: {
+        calendarProvider: 'financecalendar',
+        financeCalendarBaseUrl: 'https://calendar.invalid',
+        newsCalendarCacheTtlMs: minute,
+        newsCalendarStaleMaxMs: 15 * minute,
+        newsCalendarHttpTimeoutMs: 8000,
+      },
+      normalizeEvent: normalizeCalendarEvent,
+      publicationModel: NewsCalendarPublication,
+      now: () => clock,
+      fetchImpl: async () => {
+        clock += 2000; // Virtual provider latency. The Mongo publication transaction is real.
+        return upstreamAvailable ? { ok: true, json: async () => [event] } : { ok: false, status: 503 };
+      },
+    });
+
+    async function pollBetween(startOffset, endOffset) {
+      for (let offset = startOffset; offset <= endOffset; offset += 15000) {
+        clock = epoch + offset;
+        await calendar.tick();
+      }
+    }
+
+    await pollBetween(0, 25 * minute);
+    let rows = await collection.find({ feedKey: calendar.key }).sort({ generation: 1 }).toArray();
+    assert.ok(rows.length > 10);
+    for (const [index, next] of rows.slice(1).entries()) {
+      assert.ok(next.publishedAt < rows[index].freshUntil, 'replacement must be published before the preceding snapshot expires');
+    }
+
+    const readCoverage = createInstantPublicationCoverage({ feedKey: calendar.key, relevanceVersion: 'fixture' });
+    async function classify(dealId, openOffset, closeOffset) {
+      const deal = {
+        dealId, positionId: dealId + '-position', symbol: 'EURUSD',
+        openedAt: at(openOffset), closedAt: at(closeOffset),
+      };
+      const evaluatedAt = new Date(clock);
+      const { references } = await readCoverage({ deal, evaluatedAt });
+      const calendarSegments = await Promise.all(references.map(async ref => ({
+        ...ref, events: (await NewsCalendarSnapshot.findById(ref.snapshotVersion).lean()).events,
+      })));
+      return classifyInstantNewsEvidence({ deal, evaluatedAt, calendarSegments });
+    }
+
+    const ordinary = await classify('ordinary', 6 * minute, 6 * minute + 30000);
+    assert.equal(ordinary.status, 'NON_QUALIFYING');
+
+    const heldAcrossNews = await classify('news', 6 * minute, 18 * minute);
+    assert.equal(heldAcrossNews.status, 'QUALIFYING');
+    assert.equal(heldAcrossNews.matchedEvents[0].heldAcrossRelease, true);
+    assert.equal(heldAcrossNews.matchedEvents[0].openedInWindow, false);
+    assert.equal(heldAcrossNews.matchedEvents[0].closedInWindow, false);
+
+    const lastHealthy = rows.at(-1);
+    upstreamAvailable = false;
+    await pollBetween(25 * minute + 15000, 28 * minute);
+    assert.equal(await collection.countDocuments({ feedKey: calendar.key }), rows.length);
+    upstreamAvailable = true;
+    await pollBetween(28 * minute + 15000, 37 * minute);
+    rows = await collection.find({ feedKey: calendar.key }).sort({ generation: 1 }).toArray();
+    const recovered = rows.find(row => row.generation > lastHealthy.generation);
+    assert.ok(recovered.publishedAt > lastHealthy.freshUntil);
+    const acrossOutage = await classify('outage', 24 * minute, 31 * minute);
+    assert.equal(acrossOutage.status, 'REVIEW');
+    assert.ok(acrossOutage.reviewReasons.includes('CALENDAR_COVERAGE_INCOMPLETE'));
+  });
+});
