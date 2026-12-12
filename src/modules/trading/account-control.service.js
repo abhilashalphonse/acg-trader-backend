@@ -4,7 +4,7 @@ const { assertPermissionContract } = require('./trading-permission-contract');
 const crypto = require('crypto');
 const mongoose = require('mongoose');
 const { AppError } = require('../../shared/errors/app-error');
-const { normalizeDecimal, compareDecimal } = require('../../shared/decimal/decimal');
+const { addDecimal, normalizeDecimal, compareDecimal } = require('../../shared/decimal/decimal');
 const { TradingAccount } = require('../accounts/trading-account.model');
 const { AccountLifecycleEvent } = require('../accounts/account-lifecycle-event.model');
 const { Order } = require('./order.model');
@@ -17,7 +17,7 @@ const { dayKeyInTimezone } = require('./risk-day-engine');
 const { AccountRiskEvent } = require('./account-risk-event.model');
 const { AccountPolicyTransition } = require('./account-policy-transition.model');
 const { isInstantProduct, INSTANT_PRODUCT, INSTANT_RISK_POLICY_VERSION, LEVERAGE_CAPS } = require('./instant-execution-policy');
-const { instantStagingRiskPolicy, readInstantRisk } = require('./instant-risk-policy');
+const { instantStagingRiskPolicy, planInstantScale, readInstantRisk, validateInstantCurrentRisk, latchInstantDailyPause } = require('./instant-risk-policy');
 
 const RESTRICTED_STATUSES = new Set(['BREACHED', 'DISABLED', 'CLOSED']);
 const ACG_FUNDED_V1_POLICY_VERSION = 'ACG_FUNDED_V1';
@@ -299,6 +299,91 @@ class AccountControlService {
       activation: result.activation,
       idempotentReplay: result.idempotentReplay,
     };
+  }
+
+  async scaleInstant(accountId, command, principal) {
+    if ((!this.instantLiveEnabled && !this.instantStagingActivationEnabled)
+      || !this.legacyFundedTenantId || String(principal?.tenantId) !== String(this.legacyFundedTenantId)
+      || !principal?.scopes?.includes(INSTANT_ACTIVATION_SCOPE)) {
+      throw new AppError('Instant scaling is unavailable', { statusCode: 404, code: 'INSTANT_SCALE_DISABLED' });
+    }
+    const { stepId, fundedAccountId, ownerExternalRef, fromAllocationUsd, toAllocationUsd } = command;
+    const key = String(accountId);
+    const idempotencyKey = 'instant-scale:' + stepId;
+    const scope = { tenantId: principal.tenantId, accountId: key };
+    const result = await this.commandQueue.run(key, () => this.runTransaction(async session => {
+      const account = await this.accountModel.findOne({ tenantId: scope.tenantId, _id: key }).session(session);
+      if (!account || !isInstantProduct(account.metadata) || account.currency !== 'USD'
+        || account.ownerExternalRef !== ownerExternalRef
+        || (account.metadata?.get?.('fundedAccountId') ?? account.metadata?.fundedAccountId) !== fundedAccountId) {
+        throw accountNotFound();
+      }
+      const existing = await this.ledgerModel.findOne({ ...scope, idempotencyKey }).session(session);
+      const receiptFor = row => ({
+        stepId, fundedAccountId, ownerExternalRef, traderAccountId: key, fromAllocationUsd, toAllocationUsd,
+        creditUsd: normalizeDecimal(row.amount), appliedAt: row.metadata.get('appliedAt'),
+        financialRevision: Number(row.metadata.get('financialRevision')),
+      });
+      if (existing) {
+        if (existing.reason !== 'INSTANT_SCALE_CREDIT'
+          || existing.metadata.get('fromAllocationUsd') !== String(fromAllocationUsd)
+          || existing.metadata.get('toAllocationUsd') !== String(toAllocationUsd)) {
+          throw new AppError('Instant scaling step was already used', { statusCode: 409, code: 'INSTANT_SCALE_CONFLICT' });
+        }
+        return { receipt: receiptFor(existing), account, replayed: true };
+      }
+      if (account.instantActivationRevokedAt || RESTRICTED_STATUSES.has(account.status)) {
+        throw new AppError('The account permanently lost access before scaling was applied', {
+          statusCode: 409, code: 'INSTANT_SCALE_ACCOUNT_TERMINAL',
+        });
+      }
+      if (command.receiptOnly) {
+        throw new AppError('No confirmed scaling receipt exists', { statusCode: 404, code: 'INSTANT_SCALE_RECEIPT_NOT_FOUND' });
+      }
+      if (account.status !== 'ACTIVE' || !account.tradingEnabled || account.instantActivationRevokedAt
+        || account.riskProcessingState !== 'RESOLVED' || String(account.marginStopOutState || 'NONE') !== 'NONE'
+        || compareDecimal(account.state.floatingPnl, '0') !== 0 || compareDecimal(account.state.usedMargin, '0') !== 0
+        || compareDecimal(account.state.balance, account.state.equity) !== 0) {
+        throw new AppError('Account must be active and flat to scale', { statusCode: 409, code: 'INSTANT_SCALE_NOT_READY' });
+      }
+      const appliedAt = this.now();
+      const currentRisk = validateInstantCurrentRisk(account, dayKeyInTimezone(appliedAt, 'UTC'));
+      const position = await this.positionModel.exists({ ...scope, status: 'OPEN' }).session(session);
+      const order = await this.orderModel.exists({
+        ...scope, status: mongoose.trusted({ $in: ['PENDING', 'TRIGGERED'] }),
+      }).session(session);
+      if (position || order) {
+        throw new AppError('Close positions and cancel pending orders before scaling', { statusCode: 409, code: 'INSTANT_SCALE_NOT_READY' });
+      }
+
+      const plan = planInstantScale(account, fromAllocationUsd, toAllocationUsd);
+      latchInstantDailyPause(account, currentRisk);
+      const balanceBefore = normalizeDecimal(account.state.balance);
+      const balanceAfter = addDecimal(balanceBefore, plan.credit);
+      account.state.balance = balanceAfter;
+      account.state.equity = balanceAfter;
+      account.state.freeMargin = balanceAfter;
+      account.state.dailyStartEquity = addDecimal(account.state.dailyStartEquity, plan.credit);
+      account.instantRisk.scaledAllocation = plan.scaledAllocation;
+      account.instantRisk.scaleFloor = plan.scaleFloor;
+      account.instantRisk.scaleFloorLocked = plan.scaleFloorLocked;
+      account.instantRisk.highWaterBalance = plan.highWaterBalance;
+      const riskPolicy = instantStagingRiskPolicy(plan.scaledAllocation);
+      account.riskPolicy.dailyLoss.limit = riskPolicy.dailyLoss.limit;
+      account.riskPolicy.maxLoss.limit = riskPolicy.maxLoss.limit;
+      account.financialRevision = Number(account.financialRevision || 0) + 1;
+      await account.save({ session });
+
+      const ledger = new this.ledgerModel({
+        ...scope, type: 'ADJUSTMENT', amount: plan.credit, balanceBefore, balanceAfter,
+        currency: 'USD', referenceType: 'SYSTEM', referenceId: stepId, idempotencyKey, reason: 'INSTANT_SCALE_CREDIT',
+        metadata: { fromAllocationUsd, toAllocationUsd, appliedAt: appliedAt.toISOString(), financialRevision: account.financialRevision },
+      });
+      await ledger.save({ session });
+      return { receipt: receiptFor(ledger), account, replayed: false };
+    }));
+    if (!result.replayed) this.#emit('trading.account.updated', serializeControlledAccount(result.account));
+    return result.receipt;
   }
 
   async #assertInstantReadyForActivation(account, session) {

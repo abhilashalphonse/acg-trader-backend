@@ -18,10 +18,12 @@ function instantStagingRiskPolicy(allocation) {
 
 function readInstantRisk(account) {
   const state = account?.instantRisk;
-  let originalAllocation, highWaterBalance;
+  let originalAllocation, highWaterBalance, scaledAllocation, scaleFloor;
   try {
     originalAllocation = state?.originalAllocation == null ? null : normalizeDecimal(state.originalAllocation);
     highWaterBalance = state?.highWaterBalance == null ? null : normalizeDecimal(state.highWaterBalance);
+    scaledAllocation = state?.scaledAllocation == null ? null : normalizeDecimal(state.scaledAllocation);
+    scaleFloor = state?.scaleFloor == null ? null : normalizeDecimal(state.scaleFloor);
   } catch {
     return null;
   }
@@ -29,17 +31,43 @@ function readInstantRisk(account) {
     || originalAllocation == null || compareDecimal(originalAllocation, '0') <= 0
     || highWaterBalance == null || compareDecimal(highWaterBalance, originalAllocation) < 0) return null;
 
-  const trailingLossLimit = multiplyDecimal(originalAllocation, TRAILING_LOSS_RATE);
+  const allocation = scaledAllocation ?? originalAllocation;
+  if (scaledAllocation && (!scaleFloor || compareDecimal(allocation, originalAllocation) <= 0
+    || compareDecimal(allocation, '25000') > 0 || compareDecimal(scaleFloor, allocation) > 0)) return null;
+  const trailingLossLimit = multiplyDecimal(allocation, TRAILING_LOSS_RATE);
   const trailingThreshold = subtractDecimal(highWaterBalance, trailingLossLimit);
-  const permanentFloor = compareDecimal(trailingThreshold, originalAllocation) < 0 ? trailingThreshold : originalAllocation;
-  const dailyLossLimit = multiplyDecimal(originalAllocation, DAILY_AND_FLOATING_LOSS_RATE);
+  const locked = state.scaleFloorLocked === true || compareDecimal(trailingThreshold, allocation) >= 0;
+  const permanentFloor = locked ? allocation
+    : scaleFloor && compareDecimal(scaleFloor, trailingThreshold) > 0 ? scaleFloor : trailingThreshold;
+  const dailyLossLimit = multiplyDecimal(allocation, DAILY_AND_FLOATING_LOSS_RATE);
   return {
     originalAllocation,
+    ...(scaledAllocation && { scaledAllocation, floorLocked: locked }),
     highWaterBalance,
     permanentFloor,
     dailyLossLimit,
     floatingLossLimit: dailyLossLimit,
     dailyPausedRiskDayKey: state.dailyPausedRiskDayKey || null,
+  };
+}
+
+function planInstantScale(account, fromAllocation, toAllocation) {
+  const risk = readInstantRisk(account);
+  const current = Number(risk?.scaledAllocation ?? risk?.originalAllocation);
+  const next = Math.min(25000, current + Math.floor(Math.min(current / 2, 5000) / 250) * 250);
+  if (!risk || !Number.isSafeInteger(fromAllocation) || fromAllocation !== current
+    || toAllocation !== next || next <= current) {
+    throw new AppError('Instant scaling does not match the current allocation and permitted step', {
+      statusCode: 409, code: 'INSTANT_SCALE_CONFLICT',
+    });
+  }
+  const credit = String(next - current);
+  return {
+    credit,
+    scaledAllocation: String(next),
+    scaleFloor: addDecimal(risk.permanentFloor, credit),
+    scaleFloorLocked: risk.floorLocked === true || compareDecimal(risk.permanentFloor, String(current)) === 0,
+    highWaterBalance: addDecimal(risk.highWaterBalance, credit),
   };
 }
 
@@ -82,7 +110,7 @@ function evaluateInstantRisk(context) {
   if (!floorReached && !floatingLossReached) return dailyLossFloor == null ? { ...outcome, unresolved: true } : outcome;
 
   const reason = floorReached ? 'MAX_LOSS_LIMIT_REACHED' : 'FLOATING_LOSS_LIMIT_REACHED';
-  const limitAmount = floorReached ? multiplyDecimal(risk.originalAllocation, TRAILING_LOSS_RATE) : risk.floatingLossLimit;
+  const limitAmount = floorReached ? multiplyDecimal(risk.scaledAllocation ?? risk.originalAllocation, TRAILING_LOSS_RATE) : risk.floatingLossLimit;
   const breachAmount = floorReached ? subtractDecimal(risk.permanentFloor, equity) : subtractDecimal(floatingPnlThreshold, floatingPnl);
   return {
     ...outcome,
@@ -103,6 +131,7 @@ function evaluateInstantRisk(context) {
       dailyPaused: dailyPause,
       initialBalance: risk.originalAllocation,
       originalAllocation: risk.originalAllocation,
+      ...(risk.scaledAllocation && { scaledAllocation: risk.scaledAllocation }),
       highWaterBalance: risk.highWaterBalance,
       permanentFloor: risk.permanentFloor,
       floatingPnlThreshold,
@@ -123,7 +152,7 @@ function evaluateInstantRisk(context) {
   };
 }
 
-function validateInstantRiskForOpen(account, utcDayKey) {
+function validateInstantCurrentRisk(account, utcDayKey) {
   if (account.riskDayKey !== utcDayKey) {
     throw new AppError('Instant trading is waiting for its UTC risk-day baseline', {
       statusCode: 409, code: 'INSTANT_RISK_DAY_PENDING',
@@ -147,6 +176,11 @@ function validateInstantRiskForOpen(account, utcDayKey) {
       statusCode: 409, code: outcome.reason, details: outcome.evidence,
     });
   }
+  return outcome;
+}
+
+function validateInstantRiskForOpen(account, utcDayKey) {
+  const outcome = validateInstantCurrentRisk(account, utcDayKey);
   if (outcome.dailyPaused) {
     throw new AppError('New exposure is paused for the remainder of the UTC trading day', {
       statusCode: 409, code: 'INSTANT_DAILY_LOSS_PAUSED', details: { riskDayKey: utcDayKey },
@@ -156,10 +190,12 @@ function validateInstantRiskForOpen(account, utcDayKey) {
 
 module.exports = {
   instantStagingRiskPolicy,
+  planInstantScale,
   readInstantRisk,
   instantJournalFields,
   advanceInstantHighWater,
   latchInstantDailyPause,
   evaluateInstantRisk,
+  validateInstantCurrentRisk,
   validateInstantRiskForOpen,
 };

@@ -38,8 +38,15 @@ async function calculateInstantFinancialEvidence({ account, ledger, deals, prior
   const openingDeals = new Map(deals.filter(deal => OPEN_TYPES.has(deal.type)).map(deal => [deal.dealId, deal]));
   const realized = new Map();
   const costEntries = [];
+  let scaleCredits = '0';
   for (const entry of ledger) {
     if (entry.type === 'DEPOSIT') continue;
+    if (entry.type === 'ADJUSTMENT' && entry.reason === 'INSTANT_SCALE_CREDIT'
+      && entry.referenceType === 'SYSTEM' && entry.idempotencyKey === `instant-scale:${entry.referenceId}`
+      && compareDecimal(entry.amount, '0') > 0) {
+      scaleCredits = addDecimal(scaleCredits, entry.amount);
+      continue;
+    }
     if (entry.type === 'REALIZED_PNL' && entry.referenceType === 'DEAL' && closeDeals.has(entry.referenceId) && !realized.has(entry.referenceId)) {
       realized.set(entry.referenceId, entry.amount);
     } else if (COST_TYPES.has(entry.type) && (entry.type === 'SWAP' || compareDecimal(entry.amount, '0') <= 0)) {
@@ -63,7 +70,11 @@ async function calculateInstantFinancialEvidence({ account, ledger, deals, prior
   }
   const balance = sum(ledger.map(entry => entry.amount));
   if (!moneyEqual(balance, account.state.balance)) throw review('Instant ledger did not reconcile to the current trading balance.');
-  const net = subtractDecimal(balance, risk.originalAllocation);
+  const principal = risk.scaledAllocation ?? risk.originalAllocation;
+  if (!moneyEqual(scaleCredits, subtractDecimal(principal, risk.originalAllocation))) {
+    throw review('Instant scaling ledger does not match the account allocation.');
+  }
+  const net = subtractDecimal(balance, principal);
   const knownEntries = new Set(ledger.map(entry => entry.entryId));
   if (priorReceipts.some(receipt => !knownEntries.has(receipt.grossLedgerEntryId)
     || (receipt.newsLedgerEntryId && (!knownEntries.has(receipt.newsLedgerEntryId) || !receipt.newsEvidenceDealIds?.length)))) {

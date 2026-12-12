@@ -4,7 +4,7 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const { instantAccountFields } = require('./fixtures/instant-risk');
 const {
-  readInstantRisk, evaluateInstantRisk, validateInstantRiskForOpen, latchInstantDailyPause,
+  readInstantRisk, evaluateInstantRisk, validateInstantRiskForOpen, latchInstantDailyPause, planInstantScale, advanceInstantHighWater,
 } = require('../../src/modules/trading/instant-risk-policy');
 const {
   applyCloseAccountAndPositionMutation, applyOpenAccountMutation,
@@ -78,6 +78,47 @@ test('hard losses use exact equity/floating equality and origination allocation'
   const both = evaluate(instant, '4700', '-151');
   assert.deepEqual(both.evidence.triggeredRules, ['MAX_DRAWDOWN', 'FLOATING_LOSS']);
   assert.equal(both.evidence.dailyPaused, true);
+});
+
+test('scaling retains the dollar drawdown buffer and adopts scaled daily and floating thresholds', () => {
+  const instant = account();
+  advanceInstantHighWater(instant, '5100');
+  const before = readInstantRisk(instant);
+  assert.equal(before.permanentFloor, '4800');
+  const { credit, ...riskUpdate } = planInstantScale(instant, 5000, 7500);
+  Object.assign(instant.instantRisk, riskUpdate);
+  instant.state.dailyStartEquity = '7500';
+  assert.equal(credit, '2500');
+  const scaled = readInstantRisk(instant);
+  assert.deepEqual([scaled.highWaterBalance, scaled.permanentFloor, scaled.dailyLossLimit, scaled.floatingLossLimit],
+    ['7600', '7300', '225', '225']);
+  advanceInstantHighWater(instant, '7700');
+  assert.equal(readInstantRisk(instant).permanentFloor, '7300');
+  advanceInstantHighWater(instant, '7800');
+  assert.equal(readInstantRisk(instant).permanentFloor, '7350');
+  instant.state.dailyStartEquity = '7800';
+  assert.equal(evaluate(instant, '7575.0001', '-224.9999').dailyPaused, false);
+  assert.equal(evaluate(instant, '7575', '-224.9999').dailyPaused, true);
+  const floating = evaluate(instant, '7600', '-225');
+  assert.equal(floating.reason, 'FLOATING_LOSS_LIMIT_REACHED');
+  assert.equal(floating.evidence.limitAmount, '225');
+  assert.equal(evaluate(instant, '7350').evidence.limitAmount, '450');
+});
+
+test('scaling preserves a locked floor at each step even when the new trailing formula is lower', () => {
+  const instant = account();
+  advanceInstantHighWater(instant, '5300');
+  assert.equal(readInstantRisk(instant).permanentFloor, '5000');
+  const first = planInstantScale(instant, 5000, 7500);
+  Object.assign(instant.instantRisk, first);
+  assert.equal(readInstantRisk(instant).floorLocked, true);
+  assert.equal(readInstantRisk(instant).permanentFloor, '7500');
+  assert.equal(evaluate(instant, '7500').reason, 'MAX_LOSS_LIMIT_REACHED');
+  const second = planInstantScale(instant, 7500, 11250);
+  Object.assign(instant.instantRisk, second);
+  assert.equal(readInstantRisk(instant).floorLocked, true);
+  assert.equal(readInstantRisk(instant).permanentFloor, '11250');
+  assert.equal(evaluate(instant, '11500', '-337.5').reason, 'FLOATING_LOSS_LIMIT_REACHED');
 });
 
 test('daily loss latch survives recovery but is scoped to the next evaluated UTC day', () => {

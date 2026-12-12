@@ -58,6 +58,9 @@ const accountStateSchema = new Schema({
 const instantRiskSchema = new Schema({
   originalAllocation: { type: Decimal128, required: true, immutable: true },
   highWaterBalance: { type: Decimal128, required: true },
+  scaledAllocation: Decimal128,
+  scaleFloor: Decimal128,
+  scaleFloorLocked: Boolean,
   dailyPausedRiskDayKey: { type: String, default: null },
 }, { _id: false });
 

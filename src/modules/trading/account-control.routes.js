@@ -110,6 +110,15 @@ function createAccountControlRouter(runtime, authService) {
     const result = await runtime.accountControlService.activateInstantLive(accountId, claims, req.servicePrincipal);
     res.status(result.idempotentReplay ? 200 : 201).json(result);
   });
+  router.post('/:accountId/scale-instant', requireServicePrincipal(authService, INSTANT_ACTIVATION_SCOPE), requireConfiguredLegacyTenant(runtime), async (req, res) => {
+    const command = parse(z.object({
+      stepId: z.string().regex(/^[a-f0-9]{24}$/), fundedAccountId: z.string().min(1).max(128),
+      ownerExternalRef: z.string().min(1).max(128), receiptOnly: z.boolean().optional(),
+      fromAllocationUsd: z.number().int().positive(), toAllocationUsd: z.number().int().max(25000),
+    }).strict(), req.body);
+    const receipt = await runtime.accountControlService.scaleInstant(parseId(req.params.accountId), command, req.servicePrincipal);
+    res.set('Cache-Control', 'no-store').json(receipt);
+  });
   const instantSettlementRoutes = express.Router({ mergeParams: true });
   instantSettlementRoutes.use(requireServicePrincipal(authService, 'accounts:instant-settle'), requireConfiguredLegacyTenant(runtime), async (req, _res, next) => {
     if (!runtime.instantSettlement) throw new AppError('Instant settlement staging is disabled', { statusCode: 404, code: 'INSTANT_SETTLEMENT_DISABLED' });

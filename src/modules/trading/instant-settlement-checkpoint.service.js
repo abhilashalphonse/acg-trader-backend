@@ -218,6 +218,7 @@ function buildInstantSettlementCheckpoint({ tenantId, accountId, claimId, accoun
     [state?.usedMargin, '0'],
     [context.usedMargin, '0'],
     [risk.originalAllocation, journalRisk?.originalAllocation],
+    [risk.scaledAllocation ?? risk.originalAllocation, journalRisk?.scaledAllocation ?? journalRisk?.originalAllocation],
     [risk.highWaterBalance, journalRisk?.highWaterBalance],
     [risk.permanentFloor, journalRisk?.permanentFloor],
   ];

@@ -166,6 +166,11 @@ class PendingOrderService {
           });
 
           const policyDecision = await this.tradingPermissionPolicyService?.authorizeExecution({ account, instrument, session, action: 'PENDING_CREATE', referenceId: normalized.clientOrderId });
+          if (account.instantRisk) {
+            // Share the account write fence with scaling even when news enforcement is off.
+            account.policyExecutionRevision = Number(account.policyExecutionRevision || 0) + 1;
+            await account.save({ session });
+          }
           const now = new Date(nowMs);
           const order = new this.orderModel({
             metadata: policyMetadata(policyDecision),
