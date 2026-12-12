@@ -10,8 +10,12 @@ const REFRESH_POLL_MS = 15000;
 
 class NewsCalendarSnapshotService {
   constructor({ config, normalizeEvent, snapshotModel = NewsCalendarSnapshot, stateModel = NewsCalendarState,
-    publicationModel = null, runTransaction = runMongoTransaction, fetchImpl = globalThis.fetch, now = Date.now, logger = null }) {
-    Object.assign(this, { config, normalizeEvent, snapshotModel, stateModel, publicationModel, runTransaction, fetch: fetchImpl, now, logger });
+    publicationModel = null, instantCalendarValidated = false, runTransaction = runMongoTransaction,
+    fetchImpl = globalThis.fetch, now = Date.now, logger = null }) {
+    Object.assign(this, {
+      config, normalizeEvent, snapshotModel, stateModel, publicationModel, instantCalendarValidated,
+      runTransaction, fetch: fetchImpl, now, logger,
+    });
     this.owner = crypto.randomUUID();
     // Separate immutable snapshot pointers prevent old commercial-feed data from
     // being mistaken for new free-feed evidence.
@@ -110,8 +114,9 @@ class NewsCalendarSnapshotService {
           await this.publicationModel.create([{
             _id: snapshot._id, feedKey: this.key, generation: claim.generation, publishedAt,
             freshUntil: new Date(freshUntil),
-            dataStatus: this.config.calendarProvider === 'showmytrades' && !this.config.freeCalendarValidated
-              ? 'PENDING_VALIDATION' : 'FRESH',
+            dataStatus: this.instantCalendarValidated
+              && (this.config.calendarProvider !== 'showmytrades' || this.config.freeCalendarValidated)
+              ? 'FRESH' : 'PENDING_VALIDATION',
           }], { session });
         }
         return pointer;

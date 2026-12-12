@@ -1,10 +1,9 @@
 'use strict';
 
-const { createHash } = require('node:crypto');
 const mongoose = require('mongoose');
 const { Deal } = require('./deal.model');
 const { Position } = require('./position.model');
-const { NewsCalendarSnapshot } = require('./news-calendar-snapshot.model');
+const { NewsCalendarSnapshot, verifiedCalendarSnapshot } = require('./news-calendar-snapshot.model');
 const { DEAL_TYPES } = require('./trading.constants');
 const { classifyInstantNewsEvidence, NEWS_WINDOW_MS } = require('./instant-news-evidence');
 
@@ -81,7 +80,7 @@ class InstantNewsEvidenceReader {
 
     const versions = [...new Set(coverage.references.map(ref => ref?.snapshotVersion).filter(identifier))];
     const rows = versions.length ? await this.snapshotModel.find({ _id: mongoose.trusted({ $in: versions }) }).lean() : [];
-    const snapshots = new Map(rows.filter(verifiedSnapshot).map(row => [row._id, row]));
+    const snapshots = new Map(rows.filter(verifiedCalendarSnapshot).map(row => [row._id, row]));
     const reasons = new Set();
     const calendarSegments = [];
     const captures = new Map();
@@ -141,11 +140,6 @@ function validReference(reference, snapshot, symbol, evaluated) {
   return dateMs(snapshot.fetchedAt) <= observed && observed <= evaluated
     && sourceFrom <= observed && observed < sourceTo
     && sourceFrom <= from && from < to && to <= sourceTo;
-}
-
-function verifiedSnapshot(snapshot) {
-  return identifier(snapshot.provider) && Array.isArray(snapshot.events)
-    && createHash('sha256').update(JSON.stringify(snapshot.events)).digest('hex') === snapshot.checksum;
 }
 
 function review(deal, evaluatedAt, reason) {

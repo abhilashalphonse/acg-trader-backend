@@ -133,6 +133,19 @@ function createAccountControlRouter(runtime, authService) {
     res.json(await runtime.instantSettlement.commit(req.instantSettlementScope, req.body));
   });
   router.use('/:accountId/instant-settlement/:claimId', instantSettlementRoutes);
+  router.get('/:accountId/instant-news-calendar', requireServicePrincipal(authService, ['accounts:read', 'accounts:write']), requireConfiguredLegacyTenant(runtime), async (req, res) => {
+    if (!runtime.instantDashboardCalendar) {
+      throw new AppError('Instant calendar is disabled', { statusCode: 404, code: 'INSTANT_CALENDAR_DISABLED' });
+    }
+    const accountId = parseId(req.params.accountId);
+    await assertTenantAccount(runtime, req.servicePrincipal.tenantId, accountId);
+    const account = await runtime.accountControlService.getById(accountId);
+    if (account.capabilities?.commercialProduct !== INSTANT_PRODUCT) {
+      throw new AppError('Instant account not found', { statusCode: 404, code: 'INSTANT_ACCOUNT_NOT_FOUND' });
+    }
+    const { from, to } = parse(z.object({ from: z.string().max(10), to: z.string().max(10) }).strict(), req.query);
+    res.set('Cache-Control', 'no-store').json(await runtime.instantDashboardCalendar({ from, to }));
+  });
   router.get('/:accountId/instant-news-evidence/:dealId', requireServicePrincipal(authService, 'accounts:instant-evidence'), requireConfiguredLegacyTenant(runtime), async (req, res) => {
     if (!runtime.instantNewsEvidence) throw new AppError('Instant staging evidence is disabled', { statusCode: 404, code: 'INSTANT_EVIDENCE_DISABLED' });
     const accountId = parseId(req.params.accountId);

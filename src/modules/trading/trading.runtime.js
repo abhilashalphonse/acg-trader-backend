@@ -36,8 +36,10 @@ const { createInstantFinancialEvidenceReader } = require('./instant-financial-ev
 const { InstantSettlementCheckpointService } = require('./instant-settlement-checkpoint.service');
 const { createInstantSettlementTransport } = require('./instant-settlement-transport');
 const {
-  createInstantPublicationCoverage, resolveStagingEventRelevance, normalizeInstantCalendarEvent, INSTANT_RELEVANCE_VERSION,
+  createInstantPublicationCoverage, resolveStagingEventRelevance, normalizeInstantCalendarEvent,
+  createInstantDashboardCalendar, launchCurrencies, INSTANT_RELEVANCE_VERSION,
 } = require('./instant-news-publication');
+const { SHOW_MY_TRADES_CURRENCIES } = require('./free-calendar-sources');
 const { normalizeCalendarEvent } = require('./trading-permission-policy.service');
 const { WeekendHoldingEngine } = require('./weekend-holding.engine');
 const { WeekendActionService } = require('./weekend-action.service');
@@ -69,16 +71,25 @@ function createTradingRuntime({ marketRuntime }) {
   });
   const postFillRiskService = new PostFillRiskService({ platformEventRelay });
   const instantSettlementEnabled = env.instantStagingActivationEnabled || env.instantLiveEnabled;
+  const instantCalendarValidated = env.instantCalendarValidated
+    && (env.tradingPermissions.calendarProvider !== 'showmytrades'
+      || (env.tradingPermissions.freeCalendarValidated
+        && launchCurrencies.every(currency => SHOW_MY_TRADES_CURRENCIES.includes(currency))));
   const calendarSnapshots = new NewsCalendarSnapshotService({
     config: env.tradingPermissions,
     normalizeEvent: instantSettlementEnabled ? normalizeInstantCalendarEvent : normalizeCalendarEvent,
     publicationModel: instantSettlementEnabled ? NewsCalendarPublication : null,
+    instantCalendarValidated,
     logger,
   });
   const instantNewsEvidence = instantSettlementEnabled ? new InstantNewsEvidenceReader({
-    readCoverage: createInstantPublicationCoverage({ feedKey: calendarSnapshots.key, relevanceVersion: INSTANT_RELEVANCE_VERSION }),
+    readCoverage: createInstantPublicationCoverage({
+      feedKey: calendarSnapshots.key, relevanceVersion: INSTANT_RELEVANCE_VERSION, validated: instantCalendarValidated,
+    }),
     resolveEventRelevance: resolveStagingEventRelevance,
   }) : null;
+  const instantDashboardCalendar = instantSettlementEnabled
+    ? createInstantDashboardCalendar({ feedKey: calendarSnapshots.key, validated: instantCalendarValidated }) : null;
   const instantSettlement = instantNewsEvidence ? createInstantSettlementTransport({
     checkpointService: new InstantSettlementCheckpointService({
       readFinancialEvidence: createInstantFinancialEvidenceReader({ newsEvidence: instantNewsEvidence }),
@@ -322,6 +333,7 @@ function createTradingRuntime({ marketRuntime }) {
     tradingPermissionPolicyService,
     readAiCalendarSnapshot: nowMs => calendarSnapshots.read(nowMs),
     instantNewsEvidence,
+    instantDashboardCalendar,
     instantSettlement,
     policyControlService,
     policyMetricsService,

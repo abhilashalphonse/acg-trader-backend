@@ -9,7 +9,8 @@ const { verifyTransactionSupport } = require('../../src/config/database');
 const { NewsCalendarSnapshot, NewsCalendarPublication } = require('../../src/modules/trading/news-calendar-snapshot.model');
 const { NewsCalendarSnapshotService } = require('../../src/modules/trading/news-calendar-snapshot.service');
 const {
-  createInstantPublicationCoverage, resolveStagingEventRelevance, normalizeInstantCalendarEvent, INSTANT_RELEVANCE_VERSION,
+  createInstantPublicationCoverage, resolveStagingEventRelevance, normalizeInstantCalendarEvent,
+  createInstantDashboardCalendar, INSTANT_RELEVANCE_VERSION,
 } = require('../../src/modules/trading/instant-news-publication');
 const { classifyInstantNewsEvidence } = require('../../src/modules/trading/instant-news-evidence');
 
@@ -77,6 +78,7 @@ test('Instant calendar upgrade and publication continuity on a Mongo replica', {
       },
       normalizeEvent: normalizeInstantCalendarEvent,
       publicationModel: NewsCalendarPublication,
+      instantCalendarValidated: true,
       now: () => clock,
       fetchImpl: async () => {
         clock += 2000; // Virtual provider latency. The Mongo publication transaction is real.
@@ -99,6 +101,19 @@ test('Instant calendar upgrade and publication continuity on a Mongo replica', {
     }
 
     const readCoverage = createInstantPublicationCoverage({ feedKey: calendar.key, relevanceVersion: INSTANT_RELEVANCE_VERSION });
+    const readDashboard = createInstantDashboardCalendar({ feedKey: calendar.key, validated: true, now: () => clock });
+    const calendarQuery = { from: '2026-10-02', to: '2026-10-08' };
+    const displayed = await readDashboard(calendarQuery);
+    assert.equal(displayed.dataStatus, 'LIVE');
+    assert.equal(displayed.partialCoverage, true);
+    assert.equal(displayed.snapshotVersion, rows.at(-1)._id);
+    assert.deepEqual(displayed.events.map(({ id, currency, symbols }) => ({ id, currency, symbols })), [
+      { id: 'release-1', currency: 'CZK', symbols: ['EURCZK', 'USDCZK'] },
+    ]);
+    assert.equal(displayed.currencyOptions.length, 18);
+    const unavailable = createInstantDashboardCalendar({ feedKey: calendar.key, validated: false, now: () => clock });
+    assert.equal((await unavailable(calendarQuery)).dataStatus, 'PENDING_VALIDATION');
+    await assert.rejects(readDashboard({ from: '2026-02-31', to: '2026-03-08' }), { code: 'INVALID_CALENDAR_RANGE' });
     async function classify(dealId, openOffset, closeOffset, symbol = 'EURCZK') {
       const deal = {
         dealId, positionId: dealId + '-position', symbol,
@@ -128,6 +143,9 @@ test('Instant calendar upgrade and publication continuity on a Mongo replica', {
     upstreamAvailable = false;
     await pollBetween(25 * minute + 15000, 28 * minute);
     assert.equal(await collection.countDocuments({ feedKey: calendar.key }), rows.length);
+    const expired = await readDashboard(calendarQuery);
+    assert.equal(expired.dataStatus, 'UNAVAILABLE');
+    assert.deepEqual(expired.events, []);
     upstreamAvailable = true;
     await pollBetween(28 * minute + 15000, 37 * minute);
     rows = await collection.find({ feedKey: calendar.key }).sort({ generation: 1 }).toArray();

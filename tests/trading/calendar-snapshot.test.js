@@ -24,6 +24,7 @@ const event = { id: 'cpi', timestamp: '2026-10-02T13:30:00Z', impact: 'high', cu
 
 test('staging journals only the publication that wins the pointer lease', async () => {
   const f = fixture(async () => ({ ok: true, json: async () => [event] }));
+  f.service.instantCalendarValidated = true;
   const publications = [];
   const tx = { token: 'fixture' };
   f.service.publicationModel = { async create(rows, { session }) {
@@ -46,6 +47,16 @@ test('staging journals only the publication that wins the pointer lease', async 
   assert.equal(f.snapshots.size, 2);
   assert.equal(publications.length, 1);
   assert.equal(f.state.activeVersion, publications[0]._id);
+});
+
+test('a provider response cannot supply Instant evidence while the feed awaits validation', async () => {
+  const f = fixture(async () => ({ ok: true, json: async () => [event] }));
+  const publications = [];
+  f.service.publicationModel = { create: async rows => publications.push(...rows) };
+  f.service.runTransaction = async work => work(null);
+  await f.service.tick();
+  assert.equal(f.service.read().dataStatus, 'FRESH');
+  assert.equal(publications[0].dataStatus, 'PENDING_VALIDATION');
 });
 
 test('staging coverage excludes time before publication, gaps after freshness, and superseded intervals', () => {

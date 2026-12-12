@@ -128,4 +128,7 @@ function combineVerifiedCalendar(primary, official) {
   return { events: all, verification: { officialEvents: official.length, confirmed, conflicts } };
 }
 
-module.exports = { normalizeShowMyTrades, parseBlsIcs, parseIcsDate, combineVerifiedCalendar };
+module.exports = {
+  SHOW_MY_TRADES_CURRENCIES: Object.freeze([...CURRENCIES]),
+  normalizeShowMyTrades, parseBlsIcs, parseIcsDate, combineVerifiedCalendar,
+};
