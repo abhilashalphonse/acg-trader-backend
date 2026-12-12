@@ -134,16 +134,15 @@ test('Instant daily pause leaves a triggered order unfilled for revalidation aft
   assert.equal(f.positions.length, 1);
 });
 
-test('a pre-existing pending order outside the Instant launch FX list cannot fill', async t => {
+test('a pending order outside the former Instant list fills when Trader and risk permit it', async t => {
   const f = fixture(t);
   Object.assign(f.account, instantAccountFields(new Date().toISOString().slice(0, 10)));
   f.account.state.dailyStartEquity = '10000';
   f.recover();
 
-  assert.equal((await f.run()).operation, 'PENDING_REJECT');
-  assert.equal(f.order.rejectCode, 'SYMBOL_NOT_ALLOWED');
-  assert.equal(f.positions.length, 0);
-  assert.equal(f.deals.length, 0);
+  assert.equal((await f.run()).operation, 'PENDING_FILL');
+  assert.equal(f.positions.length, 1);
+  assert.equal(f.deals.length, 1);
 });
 
 test('engine retains blocked order, recovers it after restart, and retries on a qualifying tick', async t => {

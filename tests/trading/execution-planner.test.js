@@ -142,16 +142,16 @@ test('Instant margin preserves stricter account and instrument constraints', () 
   assert.equal(calculateRequiredMargin({ ...command, instrument: { ...gold, marginRate: '0.2' } }), '300');
 });
 
-test('Instant exposure is blocked for equities and unmapped asset classes', () => {
+test('Instant uses the existing Trader margin for asset classes without an Instant override', () => {
   const instant = account({ metadata: { commercialProduct: 'ACG_INSTANT' } });
-  for (const assetClass of ['EQUITY', 'OTHER', '', 'constructor']) {
+  for (const [assetClass, defaultLeverage] of [['EQUITY', 10], ['OTHER', 20]]) {
     const command = {
       account: instant,
-      instrument: instrument({ assetClass, symbol: 'UNMAPPED' }),
+      instrument: instrument({ assetClass, symbol: 'PLATFORM', contractSize: '100', defaultLeverage }),
       fillPrice: '1',
       volume: '1',
     };
-    assert.throws(() => calculateRequiredMargin(command), error => error.code === 'SYMBOL_NOT_ALLOWED');
+    assert.equal(calculateRequiredMargin(command), String(100 / defaultLeverage));
   }
 });
 
