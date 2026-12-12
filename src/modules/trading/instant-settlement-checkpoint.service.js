@@ -97,6 +97,7 @@ class InstantSettlementCheckpointService {
         };
       } catch (error) {
         if (error.statusCode !== 409) throw error;
+        if (error.code === 'INSTANT_CALENDAR_EVIDENCE_REVIEW') return { ...progress, rewardEvidenceStatus: 'CALENDAR_REVIEW' };
         return progress;
       }
     });

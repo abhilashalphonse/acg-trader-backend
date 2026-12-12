@@ -1,7 +1,7 @@
 'use strict';
 const crypto = require('crypto');
 const mongoose = require('mongoose');
-const { NewsCalendarSnapshot, NewsCalendarState } = require('./news-calendar-snapshot.model');
+const { NewsCalendarSnapshot, NewsCalendarState, calendarSnapshotChecksum } = require('./news-calendar-snapshot.model');
 const { runMongoTransaction } = require('./mongo-transaction');
 const { normalizeShowMyTrades, parseBlsIcs, combineVerifiedCalendar } = require('./free-calendar-sources');
 const DAY = 86400000;
@@ -147,10 +147,11 @@ class NewsCalendarSnapshotService {
       const { events, coverageFrom, coverageTo, ready, verification } = await this.calendarSource.load({
         now: nowMs, previous: this.snapshot,
       });
+      const evidence = { ...verification, ready };
       return {
         _id: crypto.randomUUID(), provider: this.key, events, coverageFrom, coverageTo,
-        fetchedAt: new Date(this.now()), checksum: crypto.createHash('sha256').update(JSON.stringify(events)).digest('hex'),
-        verification: { ...verification, ready },
+        fetchedAt: new Date(this.now()), checksum: calendarSnapshotChecksum(events, evidence),
+        verification: evidence,
       };
     }
     if (this.config.calendarProvider === 'showmytrades') return this.#fetchFreeSnapshot(nowMs);

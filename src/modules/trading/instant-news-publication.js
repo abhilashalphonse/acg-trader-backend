@@ -6,40 +6,29 @@ const {
 } = require('./news-calendar-snapshot.model');
 const { NEWS_WINDOW_MS } = require('./instant-news-evidence');
 const { ACG_INSTRUMENT_CATALOG } = require('../instruments/instrument-catalog');
-const { isOilInventoryEvent, normalizeCalendarEvent } = require('./trading-permission-policy.service');
-const { INSTANT_FX_SYMBOLS } = require('./instant-execution-policy');
+const { normalizeCalendarEvent } = require('./trading-permission-policy.service');
+const {
+  CALENDAR_SCOPE_VERSION, DAY_MS, newsCurrency, eventCalendarScopes, instrumentCalendarScopes,
+  scopedCalendarIntervals,
+} = require('./calendar-evidence-scope');
 const { AppError } = require('../../shared/errors/app-error');
 
-const INSTANT_RELEVANCE_VERSION = 'ACG_FX_NEWS_RELEVANCE_V2';
-const DAY_MS = 86_400_000;
-const instruments = new Map(ACG_INSTRUMENT_CATALOG.map(spec => [spec.symbol, spec]));
-const launchCurrencies = Object.freeze([...new Set(INSTANT_FX_SYMBOLS.flatMap(symbol => {
-  const { baseCurrency, quoteCurrency } = instruments.get(symbol);
-  return [newsCurrency(baseCurrency), newsCurrency(quoteCurrency)];
-}))].sort());
-
-function newsCurrency(value) {
-  const code = String(value || '').trim().toUpperCase();
-  if (!/^[A-Z]{3}$/.test(code)) return null;
-  return code === 'CNH' ? 'CNY' : code;
-}
+const INSTANT_RELEVANCE_VERSION = CALENDAR_SCOPE_VERSION;
+const catalogScopes = Object.fromEntries(ACG_INSTRUMENT_CATALOG.map(spec => [spec.symbol, instrumentCalendarScopes(spec)]));
 
 function normalizeInstantCalendarEvent(raw) {
   const event = normalizeCalendarEvent(raw);
   if (!event) return null;
-  return { ...event, instantFxCurrency: newsCurrency(raw.currency) || event.currency };
+  return { ...event, instantFxCurrency: newsCurrency(raw.currency) || event.currency, calendarScopes: eventCalendarScopes(raw) };
 }
 
-function resolveStagingEventRelevance({ symbol, event, relevanceVersion }) {
-  const instrument = instruments.get(symbol);
-  if (relevanceVersion !== INSTANT_RELEVANCE_VERSION || instrument?.assetClass !== 'FOREX') return null;
-  const currency = newsCurrency(event?.instantFxCurrency || event?.currency);
-  if (!currency) return null;
-  if (isOilInventoryEvent(event)) return false;
-  return newsCurrency(instrument.baseCurrency) === currency || newsCurrency(instrument.quoteCurrency) === currency;
+function resolveStagingEventRelevance({ symbol, event, relevanceVersion, instrumentScopes = catalogScopes }) {
+  if (relevanceVersion !== INSTANT_RELEVANCE_VERSION || !instrumentScopes[symbol]?.length) return null;
+  const scopes = eventCalendarScopes(event);
+  return scopes.length ? instrumentScopes[symbol].some(scope => scopes.includes(scope)) : null;
 }
 
-function createInstantDashboardCalendar({ feedKey, validated, now = Date.now,
+function createInstantDashboardCalendar({ feedKey, validated, requireScoped = false, now = Date.now,
   stateModel = NewsCalendarState, snapshotModel = NewsCalendarSnapshot, publicationModel = NewsCalendarPublication }) {
   return async ({ from, to }) => {
     const fromMs = calendarDay(from);
@@ -47,7 +36,7 @@ function createInstantDashboardCalendar({ feedKey, validated, now = Date.now,
     if (!Number.isFinite(fromMs) || !Number.isFinite(toMs) || toMs < fromMs || toMs - fromMs > 8 * DAY_MS) {
       throw new AppError('Invalid economic calendar date range', { statusCode: 400, code: 'INVALID_CALENDAR_RANGE' });
     }
-    const result = { currencyOptions: launchCurrencies, events: [], dataStatus: 'UNAVAILABLE' };
+    const result = { currencyOptions: [], events: [], dataStatus: 'UNAVAILABLE' };
     if (!validated) return { ...result, dataStatus: 'PENDING_VALIDATION' };
     const state = await stateModel.findById(feedKey).lean();
     if (!state?.activeVersion) return result;
@@ -56,7 +45,10 @@ function createInstantDashboardCalendar({ feedKey, validated, now = Date.now,
       publicationModel.findOne({ _id: state.activeVersion, feedKey }).lean(),
     ]);
     if (!publication || !verifiedCalendarSnapshot(snapshot)) return result;
+    const verification = snapshot.verification?.relevanceVersion === CALENDAR_SCOPE_VERSION ? snapshot.verification : null;
+    if (requireScoped && !verification) return { ...result, dataStatus: 'PENDING_VALIDATION' };
     if (publication.dataStatus === 'PENDING_VALIDATION') return { ...result, dataStatus: 'PENDING_VALIDATION' };
+    if (verification && !verification.coverage.length) return result;
     const checkedAt = now();
     const publishedAt = publication.publishedAt.getTime();
     const freshnessEnd = publication.freshUntil.getTime();
@@ -69,29 +61,39 @@ function createInstantDashboardCalendar({ feedKey, validated, now = Date.now,
     const coverageTo = snapshot.coverageTo.getTime();
     const intervalStart = Math.max(fromMs, coverageFrom);
     const intervalEnd = Math.min(requestedEnd, coverageTo);
-    let unresolvedEvents = false;
+    const instrumentScopes = verification?.instrumentScopes ?? catalogScopes;
+    const scopes = [...new Set(Object.values(instrumentScopes).flat())];
+    const currencyOptions = scopes.filter(scope => scope.startsWith('currency:')).map(scope => scope.slice(9)).sort();
+    let unresolvedEvents = Boolean(verification?.gaps.some(gap => gap.from < intervalEnd && gap.to > intervalStart));
     const events = snapshot.events.flatMap(event => {
       const time = Date.parse(event.timestamp);
       if (event.impact !== 'HIGH' || intervalStart >= intervalEnd) return [];
       if (Number.isFinite(time) && (time < intervalStart || time >= intervalEnd)) return [];
       const currency = newsCurrency(event.instantFxCurrency || event.currency);
-      if (!currency || event.allDay || !Number.isFinite(time)) {
-        unresolvedEvents = true;
+      if (event.allDay || !Number.isFinite(time)) {
+        const eventDate = calendarDay(event.date);
+        if (!Number.isFinite(eventDate) || (eventDate < intervalEnd && eventDate + DAY_MS > intervalStart)) unresolvedEvents = true;
         return [];
       }
-      const symbols = INSTANT_FX_SYMBOLS.filter(symbol => resolveStagingEventRelevance({
-        symbol, event, relevanceVersion: INSTANT_RELEVANCE_VERSION,
-      }) === true);
+      const affectedScopes = eventCalendarScopes(event);
+      if (!affectedScopes.length) unresolvedEvents = true;
+      const symbols = Object.keys(instrumentScopes).filter(symbol => resolveStagingEventRelevance({
+        symbol, event, instrumentScopes, relevanceVersion: INSTANT_RELEVANCE_VERSION,
+      }) === true && (!verification || scopedCalendarIntervals({ verification, symbol, from: time, to: time + 1 }).length));
       return symbols.length ? [{
         id: event.id, title: event.title, timestamp: event.timestamp, impact: event.impact,
-        currency, country: event.country, symbols,
+        currency: currency || null, country: event.country, symbols,
       }] : [];
     }).sort((a, b) => Date.parse(a.timestamp) - Date.parse(b.timestamp));
     return {
-      ...result, dataStatus: 'LIVE', events, snapshotVersion: snapshot._id, fetchedAt: snapshot.fetchedAt,
+      ...result, currencyOptions, dataStatus: 'LIVE', events, snapshotVersion: snapshot._id, fetchedAt: snapshot.fetchedAt,
       freshUntil: publication.freshUntil, provider: snapshot.provider, unresolvedEvents,
       coverageFrom: snapshot.coverageFrom, coverageTo: snapshot.coverageTo,
-      partialCoverage: fromMs < coverageFrom || requestedEnd > coverageTo,
+      partialCoverage: fromMs < coverageFrom || requestedEnd > coverageTo
+        || Boolean(verification && Object.keys(instrumentScopes).some(symbol => {
+          const intervals = scopedCalendarIntervals({ verification, symbol, from: intervalStart, to: intervalEnd });
+          return intervals.reduce((covered, [start, end]) => covered + end - start, 0) < intervalEnd - intervalStart;
+        })),
     };
   };
 }
@@ -123,7 +125,7 @@ function publicationReferences({ publications, symbol, from, until }) {
   });
 }
 
-function createInstantPublicationCoverage({ feedKey, relevanceVersion, validated = true, model = NewsCalendarPublication }) {
+function createInstantPublicationCoverage({ feedKey, relevanceVersion, validated = true, requireScoped = false, model = NewsCalendarPublication }) {
   return async ({ deal, evaluatedAt }) => {
     if (!validated) return { relevanceVersion, references: [] };
     const from = deal.openedAt.getTime() - NEWS_WINDOW_MS;
@@ -136,8 +138,13 @@ function createInstantPublicationCoverage({ feedKey, relevanceVersion, validated
     const subsequent = await model.find({
       feedKey, publishedAt: mongoose.trusted({ $gte: new Date(from), $lt: new Date(until) }),
     }).sort({ publishedAt: 1, generation: 1 }).lean();
+    const historical = requireScoped ? await model.findOne({
+      feedKey, publishedAt: mongoose.trusted({ $lte: evaluatedAt }), freshUntil: mongoose.trusted({ $gt: evaluatedAt }),
+    }).sort({ publishedAt: -1, generation: -1 }).lean() : null;
     return {
       relevanceVersion,
+      requireScoped,
+      historical,
       references: publicationReferences({
         publications: preceding ? [preceding, ...subsequent] : subsequent,
         symbol: deal.symbol, from, until,
@@ -148,5 +155,5 @@ function createInstantPublicationCoverage({ feedKey, relevanceVersion, validated
 
 module.exports = {
   createInstantPublicationCoverage, publicationReferences, resolveStagingEventRelevance,
-  normalizeInstantCalendarEvent, createInstantDashboardCalendar, launchCurrencies, INSTANT_RELEVANCE_VERSION,
+  normalizeInstantCalendarEvent, createInstantDashboardCalendar, INSTANT_RELEVANCE_VERSION,
 };

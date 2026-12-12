@@ -190,7 +190,7 @@ test('Instant calendar upgrade and publication continuity on a Mongo replica', {
     await calendar.tick();
     const displayed = await dashboard(query);
     assert.equal(displayed.dataStatus, 'LIVE');
-    assert.deepEqual(displayed.events[0].symbols, ['USDNOK']);
+    assert.ok(displayed.events[0].symbols.includes('USDNOK'));
     const readCoverage = createInstantPublicationCoverage({ feedKey: source.key, relevanceVersion: INSTANT_RELEVANCE_VERSION });
     const { references } = await readCoverage({
       deal: { symbol: 'USDNOK', openedAt: at(10000), closedAt: at(20000) }, evaluatedAt: at(50000),

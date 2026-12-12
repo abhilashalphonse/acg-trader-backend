@@ -82,15 +82,28 @@ async function calculateInstantFinancialEvidence({ account, ledger, deals, prior
       || !moneyEqual(deal.swap ?? '0', '0'))) costPositionIds.add(String(deal.positionId));
   }
   const evidenceDealIds = [];
+  const calendarEvidence = [];
   for (const [dealId, deal] of closeDeals) {
     if (consumed.has(dealId)) continue;
     if (!realized.has(dealId) && !costDealIds.has(dealId) && !costPositionIds.has(String(deal.positionId))
       && moneyEqual(deal.commission ?? '0', '0') && moneyEqual(deal.swap ?? '0', '0')) continue;
     const evidence = await classifyDeal(dealId);
     if (evidence?.status === 'QUALIFYING') evidenceDealIds.push(dealId);
-    else if (evidence?.status !== 'NON_QUALIFYING') throw review('An Instant close has incomplete news evidence.');
+    else if (evidence?.status !== 'NON_QUALIFYING') {
+      if (evidence?.reviewReasons?.some(reason => reason.startsWith('CALENDAR_') || reason === 'NEWS_WINDOW_OPEN')) {
+        throw new AppError('This reward needs review because a relevant news window or its calendar evidence is incomplete.', {
+          statusCode: 409, code: 'INSTANT_CALENDAR_EVIDENCE_REVIEW',
+        });
+      }
+      throw review('An Instant close has incomplete news evidence.');
+    }
+    if (evidence.captureReferences?.length) calendarEvidence.push({
+      dealId, relevanceVersion: evidence.relevanceVersion, status: evidence.status,
+      captures: evidence.captureReferences, events: evidence.matchedEvents,
+    });
   }
   evidenceDealIds.sort();
+  calendarEvidence.sort((left, right) => left.dealId.localeCompare(right.dealId));
 
   const allocations = attributeInstantTradingCosts({ deals, costEntries, trackedCloseIds: new Set([...consumed, ...evidenceDealIds]) });
   function netNews(ids) {
@@ -124,6 +137,10 @@ async function calculateInstantFinancialEvidence({ account, ledger, deals, prior
       ? 'instant-news:' + createHash('sha256').update(JSON.stringify(evidenceDealIds)).digest('hex') : null,
     newsEvidenceDealIds: evidenceDealIds,
     ...(evidenceDealIds.length && { newsCostEvidenceDigest: instantNewsCostDigest(evidenceDealIds, allocations) }),
+    ...(calendarEvidence.length && {
+      newsCalendarSnapshotIds: [...new Set(calendarEvidence.flatMap(row => row.captures.map(capture => capture.snapshotVersion)))].sort(),
+      newsCalendarEvidenceDigest: createHash('sha256').update(JSON.stringify(calendarEvidence)).digest('hex'),
+    }),
     postingScale: 18,
   };
 }

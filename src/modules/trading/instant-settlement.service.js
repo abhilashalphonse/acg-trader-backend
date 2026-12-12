@@ -209,6 +209,10 @@ function planInstantSettlement({ tenantId, accountId, claimId, checkpointId, acc
     grossAmount, newsAdjustment, newsBatchId: authorization.newsBatchId ?? null,
     ...(checkpoint.newsEvidenceDealIds && { newsEvidenceDealIds: checkpoint.newsEvidenceDealIds }),
     ...(checkpoint.newsCostEvidenceDigest && { newsCostEvidenceDigest: checkpoint.newsCostEvidenceDigest }),
+    ...(checkpoint.newsCalendarEvidenceDigest && {
+      newsCalendarEvidenceDigest: checkpoint.newsCalendarEvidenceDigest,
+      newsCalendarSnapshotIds: checkpoint.newsCalendarSnapshotIds,
+    }),
     balanceBefore, balanceAfter, dailyStartEquityBefore, dailyStartEquityAfter,
     permanentFloor: risk.permanentFloor, highWaterBalance: risk.highWaterBalance,
     dailyPausedRiskDayKey: risk.dailyPausedRiskDayKey, policyVersion, riskDayKey, riskSequence,

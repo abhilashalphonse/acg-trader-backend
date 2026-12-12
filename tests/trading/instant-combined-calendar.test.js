@@ -5,8 +5,7 @@ const test = require('node:test');
 const {
   combineInstantEvents, createInstantCombinedCalendar, normalizeOfficialSchedule, OFFICIAL_CALENDAR_PUBLISHERS,
 } = require('../../src/modules/trading/instant-combined-calendar');
-const { SHOW_MY_TRADES_CURRENCIES } = require('../../src/modules/trading/free-calendar-sources');
-const { launchCurrencies } = require('../../src/modules/trading/instant-news-publication');
+const { scopedCalendarIntervals } = require('../../src/modules/trading/calendar-evidence-scope');
 const { loadNorgesRateDecisions } = require('../../src/modules/trading/official-norges-calendar');
 const officialSample = require('./fixtures/instant-official-schedule-2026-12.json');
 
@@ -28,10 +27,8 @@ function merge(options) {
   return combineInstantEvents({ from, through, now, freeEvents: [], officialEvents: [], ...options });
 }
 
-test('the official benchmark includes events for every currency missing from ShowMyTrades without attesting completeness', () => {
+test('the official benchmark keeps tentative dates and does not attest completeness', () => {
   const record = normalizeOfficialSchedule(officialSample, now);
-  const missing = launchCurrencies.filter(currency => !SHOW_MY_TRADES_CURRENCIES.includes(currency));
-  assert.ok(missing.every(currency => record.events.some(event => event.currency === currency)));
   assert.equal(record.coverage.size, 0);
   assert.equal(record.events.find(event => event.currency === 'SGD').timestamp, null);
   assert.equal(record.events.find(event => event.currency === 'JPY').timestamp, null);
@@ -64,6 +61,7 @@ test('time conflicts, date-only events and missing upcoming entries cannot certi
   assert.deepEqual(conflict.disputes, [official.id]);
   assert.equal(conflict.events.length, 1);
   assert.equal(conflict.events[0].timestamp, official.timestamp);
+  assert.deepEqual(conflict.gaps, [{ scope: 'currency:NOK', from: Date.parse(official.timestamp), to: Date.parse(date + 'T10:00:00Z') + 1 }]);
   const tentative = merge({ officialEvents: [{ ...official, status: 'tentative', timestamp: null }] });
   assert.deepEqual(tentative.disputes, [official.id]);
   assert.equal(tentative.events[0].timestamp, null);
@@ -98,15 +96,18 @@ test('Norges Bank reads the release clock in Oslo time during winter and summer'
   }
 });
 
-test('the combined provider requires every publisher response and full reviewed currency coverage', async () => {
-  const coverage = launchCurrencies.map(currency => ({
+test('missing publishers and timing disputes invalidate only their scopes and release intervals', async () => {
+  const coverage = ['USD', 'EUR', 'GBP', 'CHF', 'NOK'].map(currency => ({
     currency, from: new Date(from).toISOString(), through: new Date(through).toISOString(),
     bank: 'https://' + OFFICIAL_CALENDAR_PUBLISHERS[currency][0],
     statistics: 'https://' + OFFICIAL_CALENDAR_PUBLISHERS[currency][1],
   }));
   const schedule = {
     version: 1, reviewedAt: new Date(now).toISOString(), coverage,
-    events: [{ ...official, id: official.id.replace('official:', '') }],
+    events: [{ ...official, id: official.id.replace('official:', '') }, {
+      id: 'eur-date-only', currency: 'EUR', series: 'rate-decision', date, status: 'tentative',
+      title: 'Unconfirmed announcement', sourceUrl: 'https://www.ecb.europa.eu/',
+    }],
   };
   let outage = false;
   const service = createInstantCombinedCalendar({
@@ -125,15 +126,19 @@ test('the combined provider requires every publisher response and full reviewed 
   });
   const ready = await service.load({ now });
   assert.equal(ready.ready, true);
-  assert.deepEqual(ready.verification.uncoveredCurrencies, []);
-  assert.equal(ready.events[0].id, official.id);
-  schedule.coverage = coverage.filter(row => row.currency !== 'DKK');
-  const partial = await service.load({ now });
-  assert.equal(partial.ready, false);
-  assert.deepEqual(partial.verification.uncoveredCurrencies, ['DKK']);
-  schedule.coverage = coverage;
+  assert.ok(ready.verification.uncoveredCurrencies.includes('DKK'));
+  assert.ok(ready.events.some(event => event.id === official.id));
+  const sample = Date.parse(date + 'T10:00:00Z');
+  const project = (result, symbol, start = sample) => scopedCalendarIntervals({
+    verification: result.verification, symbol, from: start, to: start + 3600000,
+  });
+  assert.deepEqual(project(ready, 'EURUSD'), []);
+  assert.ok(project(ready, 'EURUSD', sample - 86400000).length);
+  assert.ok(project(ready, 'GBPCHF').length);
   outage = true;
   const degraded = await service.load({ now });
-  assert.equal(degraded.ready, false);
+  assert.equal(degraded.ready, true);
   assert.equal(degraded.verification.sourceStatus.bls, 'UNAVAILABLE');
+  assert.deepEqual(project(degraded, 'GBPUSD'), []);
+  assert.ok(project(degraded, 'GBPCHF').length);
 });

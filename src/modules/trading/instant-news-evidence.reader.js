@@ -6,6 +6,7 @@ const { Position } = require('./position.model');
 const { NewsCalendarSnapshot, verifiedCalendarSnapshot } = require('./news-calendar-snapshot.model');
 const { DEAL_TYPES } = require('./trading.constants');
 const { classifyInstantNewsEvidence, NEWS_WINDOW_MS } = require('./instant-news-evidence');
+const { CALENDAR_SCOPE_VERSION, scopedCalendarIntervals } = require('./calendar-evidence-scope');
 
 const OPEN_TYPES = ['OPEN', 'REVERSE_OPEN'];
 const CLOSE_TYPES = DEAL_TYPES.filter(type => !OPEN_TYPES.includes(type));
@@ -73,12 +74,12 @@ class InstantNewsEvidenceReader {
     const base = { openingDealId: opening.dealId };
     const coverage = await this.readCoverage?.({ ...scope, deal, evaluatedAt });
     const relevanceVersion = coverage?.relevanceVersion;
-    if (!identifier(relevanceVersion) || !this.resolveEventRelevance
-      || !Array.isArray(coverage.references) || !coverage.references.length) {
+    if (!identifier(relevanceVersion) || !this.resolveEventRelevance || !Array.isArray(coverage.references)
+      || (!coverage.references.length && !coverage.historical)) {
       return { ...review(deal, evaluatedAt, LEGACY_SCOPE_INCOMPLETE), ...base };
     }
 
-    const versions = [...new Set(coverage.references.map(ref => ref?.snapshotVersion).filter(identifier))];
+    const versions = [...new Set([...coverage.references.map(ref => ref?.snapshotVersion), coverage.historical?._id].filter(identifier))];
     const rows = versions.length ? await this.snapshotModel.find({ _id: mongoose.trusted({ $in: versions }) }).lean() : [];
     const snapshots = new Map(rows.filter(verifiedCalendarSnapshot).map(row => [row._id, row]));
     const reasons = new Set();
@@ -95,26 +96,64 @@ class InstantNewsEvidenceReader {
 
       const events = [];
       const { snapshotVersion, dataStatus, observedAt, coverageFrom, coverageTo } = reference;
+      const verification = snapshot.verification?.relevanceVersion === CALENDAR_SCOPE_VERSION ? snapshot.verification : null;
+      if (coverage.requireScoped && !verification) continue;
+      if (verification && dataStatus !== 'FRESH') continue;
+      const intervals = verification
+        ? scopedCalendarIntervals({ verification, symbol: deal.symbol, from: coverageFrom.getTime(), to: coverageTo.getTime() })
+        : [[coverageFrom.getTime(), coverageTo.getTime()]];
+      if (!intervals.length) continue;
       for (const event of snapshot.events) {
         const releaseAt = Date.parse(event?.timestamp);
         if (Number.isFinite(releaseAt) && (releaseAt < Math.max(firstPossibleRelease, coverageFrom.getTime())
           || releaseAt > lastPossibleRelease || releaseAt >= coverageTo.getTime())) continue;
-        const relevant = this.resolveEventRelevance({ symbol: deal.symbol, event, relevanceVersion });
+        if (verification && !Number.isFinite(releaseAt)) continue; // Scoped disputes already removed their possible release interval.
+        const relevant = this.resolveEventRelevance({ symbol: deal.symbol, event, relevanceVersion,
+          ...(verification && { instrumentScopes: verification.instrumentScopes }) });
         if (relevant === true) events.push(event);
         else if (relevant !== false) reasons.add('CALENDAR_INSTRUMENT_RELEVANCE_UNRESOLVED');
       }
 
-      calendarSegments.push({ snapshotVersion, symbol: deal.symbol, dataStatus, coverageFrom, coverageTo, events });
-      const capture = {
-        snapshotVersion,
-        observedAt: observedAt.toISOString(),
-        coverageFrom: coverageFrom.toISOString(),
-        coverageTo: coverageTo.toISOString(),
-        dataStatus,
-        provider: snapshot.provider,
-        checksum: snapshot.checksum,
-      };
-      captures.set(JSON.stringify(capture), capture);
+      for (const [from, to] of intervals) {
+        const start = new Date(from);
+        const end = new Date(to);
+        calendarSegments.push({ snapshotVersion, symbol: deal.symbol, dataStatus, coverageFrom: start, coverageTo: end, events });
+        const capture = {
+          snapshotVersion, observedAt: observedAt.toISOString(), coverageFrom: start.toISOString(),
+          coverageTo: end.toISOString(), dataStatus, provider: snapshot.provider, checksum: snapshot.checksum,
+        };
+        captures.set(JSON.stringify(capture), capture);
+      }
+    }
+
+    const historical = coverage.historical;
+    const reviewedSnapshot = snapshots.get(historical?._id);
+    const verification = reviewedSnapshot?.verification;
+    const history = verification?.history;
+    const observed = dateMs(historical?.publishedAt);
+    if (verification?.relevanceVersion === CALENDAR_SCOPE_VERSION && history?.coverage.length
+      && historical.dataStatus === 'FRESH' && dateMs(reviewedSnapshot.fetchedAt) <= observed && observed <= evaluated
+      && dateMs(historical.freshUntil) > evaluated && history.reviewedAt <= observed) {
+      const historicalVerification = { ...verification, coverage: history.coverage, gaps: history.gaps };
+      const intervals = scopedCalendarIntervals({ verification: historicalVerification, symbol: deal.symbol,
+        from: firstPossibleRelease, to: Math.min(lastPossibleRelease + 1, evaluated) });
+      const events = history.events.filter(event => this.resolveEventRelevance({
+        symbol: deal.symbol, event, relevanceVersion, instrumentScopes: verification.instrumentScopes,
+      }) === true);
+      for (const [from, to] of subtractLiveIntervals(intervals, calendarSegments)) {
+        const coverageFrom = new Date(from);
+        const coverageTo = new Date(to);
+        const snapshotVersion = reviewedSnapshot._id;
+        const dataStatus = 'FRESH';
+        calendarSegments.push({ snapshotVersion, symbol: deal.symbol, dataStatus, coverageFrom, coverageTo, events });
+        const capture = {
+          snapshotVersion, coverageFrom: coverageFrom.toISOString(), coverageTo: coverageTo.toISOString(),
+          dataStatus, provider: reviewedSnapshot.provider, checksum: reviewedSnapshot.checksum,
+          observedAt: new Date(observed).toISOString(), reviewedAt: new Date(history.reviewedAt).toISOString(),
+          kind: 'AUTHORITATIVE_REVIEW',
+        };
+        captures.set(JSON.stringify(capture), capture);
+      }
     }
 
     const result = classifyInstantNewsEvidence({ deal, evaluatedAt, calendarSegments });
@@ -128,6 +167,19 @@ class InstantNewsEvidenceReader {
       captureReferences: [...captures.keys()].sort().map(key => captures.get(key)),
     };
   }
+}
+
+function subtractLiveIntervals(intervals, segments) {
+  let remaining = intervals;
+  for (const segment of segments.filter(segment => segment.dataStatus === 'FRESH')) {
+    const from = segment.coverageFrom.getTime();
+    const to = segment.coverageTo.getTime();
+    remaining = remaining.flatMap(([start, end]) => {
+      if (to <= start || from >= end) return [[start, end]];
+      return [[start, Math.min(from, end)], [Math.max(to, start), end]].filter(([left, right]) => left < right);
+    });
+  }
+  return remaining;
 }
 
 function validReference(reference, snapshot, symbol, evaluated) {

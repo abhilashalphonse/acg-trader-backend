@@ -133,14 +133,6 @@ if (!parsed.success) {
 const raw = parsed.data;
 const selectedMongoUri = raw.ACG_MONGO_RAILWAY_CUTOVER ? raw.RAILWAY_MONGODB_URI : raw.MONGODB_URI;
 
-function isLoopbackMongo(uri) {
-  try {
-    const parsedUri = new URL(uri);
-    return parsedUri.protocol === 'mongodb:' && ['127.0.0.1', '[::1]'].includes(parsedUri.hostname);
-  } catch {
-    return false;
-  }
-}
 // Unvalidated free calendar remains non-authoritative. Permission-policy evaluation
 // treats PENDING_VALIDATION as unavailable and blocks new exposure for opted-in
 // accounts; do not crash production merely to activate information-only news.
@@ -256,8 +248,7 @@ const env = Object.freeze({
   instantCombinedCalendarEnabled: raw.INSTANT_COMBINED_CALENDAR_ENABLED,
   instantOfficialCalendarPath: raw.INSTANT_OFFICIAL_CALENDAR_PATH || null,
   instantStagingActivationEnabled: raw.INSTANT_STAGING_ACTIVATION_ENABLED && raw.ACG_DEPLOYMENT_ENV === 'staging',
-  instantLiveEnabled: raw.INSTANT_LIVE_ENABLED && raw.ACG_DEPLOYMENT_ENV === 'production'
-    && isLoopbackMongo(selectedMongoUri),
+  instantLiveEnabled: raw.INSTANT_LIVE_ENABLED && raw.ACG_DEPLOYMENT_ENV === 'production',
   tradingPermissions: Object.freeze({
     shadowEnabled: raw.TRADING_PERMISSION_SHADOW_ENABLED,
     newsEnforcementEnabled: raw.NEWS_TRADING_ENFORCEMENT,

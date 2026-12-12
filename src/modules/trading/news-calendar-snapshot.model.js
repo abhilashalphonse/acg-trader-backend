@@ -1,6 +1,7 @@
 'use strict';
 const { createHash } = require('node:crypto');
 const mongoose = require('mongoose');
+const { CALENDAR_SCOPE_VERSION } = require('./calendar-evidence-scope');
 const { Schema } = mongoose;
 
 const snapshotSchema = new Schema({
@@ -43,13 +44,19 @@ for (const operation of ['updateOne', 'updateMany', 'findOneAndUpdate', 'replace
   publicationSchema.pre(operation, function () { throw new Error('Calendar publication history is immutable'); });
 }
 
+function calendarSnapshotChecksum(events, verification) {
+  const content = verification?.relevanceVersion === CALENDAR_SCOPE_VERSION ? [events, verification] : events;
+  return createHash('sha256').update(JSON.stringify(content)).digest('hex');
+}
+
 function verifiedCalendarSnapshot(snapshot) {
   return Boolean(typeof snapshot?.provider === 'string' && snapshot.provider.trim() && Array.isArray(snapshot.events)
-    && createHash('sha256').update(JSON.stringify(snapshot.events)).digest('hex') === snapshot.checksum);
+    && calendarSnapshotChecksum(snapshot.events, snapshot.verification) === snapshot.checksum);
 }
 
 module.exports = {
   verifiedCalendarSnapshot,
+  calendarSnapshotChecksum,
   NewsCalendarSnapshot: mongoose.models.NewsCalendarSnapshot || mongoose.model('NewsCalendarSnapshot', snapshotSchema),
   NewsCalendarState: mongoose.models.NewsCalendarState || mongoose.model('NewsCalendarState', stateSchema),
   NewsCalendarPublication: mongoose.models.NewsCalendarPublication || mongoose.model('NewsCalendarPublication', publicationSchema),

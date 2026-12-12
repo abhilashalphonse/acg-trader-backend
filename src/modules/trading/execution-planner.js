@@ -19,7 +19,7 @@ const { executionPriceForVolume } = require('../market-data/execution-pricing');
 const { dayKeyInTimezone } = require('./risk-day-engine');
 const { calculateCommission: calculateTradingCommission, convertTradingCurrency } = require('./trading-costs');
 const { calculatePositionValuation } = require('./valuation-calculator');
-const { isInstantProduct, isInstantFxSymbol, instantLeverageCap, INSTANT_MINIMUM_LOT } = require('./instant-execution-policy');
+const { isInstantProduct, instantLeverageCap, INSTANT_MINIMUM_LOT } = require('./instant-execution-policy');
 const { validateInstantRiskForOpen } = require('./instant-risk-policy');
 const {
   validatePreTradeRiskPolicy,
@@ -235,11 +235,6 @@ function validateAccountForOpen(account, symbol, nowMs = Date.now()) {
   }
   const allowed = account.riskPolicy?.allowedSymbols || [];
   const canonical = normalizeSymbol(symbol);
-  if (instant && !isInstantFxSymbol(canonical)) {
-    throw new AppError('Symbol is not allowed for this Instant account', {
-      statusCode: 403, code: 'SYMBOL_NOT_ALLOWED', details: { symbol: canonical },
-    });
-  }
   if (allowed.length && !allowed.map(normalizeSymbol).includes(canonical)) throw new AppError('Symbol is not allowed for this trading account', { statusCode: 403, code: 'SYMBOL_NOT_ALLOWED', details: { symbol: canonical } });
 }
 function validateExposureLimits(account, newVolume, exposure = null, options = {}) {

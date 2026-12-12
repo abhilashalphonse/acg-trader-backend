@@ -4,6 +4,9 @@ const assert = require('node:assert/strict');
 const { createHash } = require('node:crypto');
 const test = require('node:test');
 const { InstantNewsEvidenceReader } = require('../../src/modules/trading/instant-news-evidence.reader');
+const { calendarSnapshotChecksum } = require('../../src/modules/trading/news-calendar-snapshot.model');
+const { CALENDAR_SCOPE_VERSION } = require('../../src/modules/trading/calendar-evidence-scope');
+const { resolveStagingEventRelevance } = require('../../src/modules/trading/instant-news-publication');
 
 const time = Date.parse('2026-12-10T12:00:00.000Z');
 const at = (minutes) => new Date(time + minutes * 60_000);
@@ -78,6 +81,50 @@ function fixture({
   });
   return { calls, evaluate: (overrides = {}) => reader.evaluate({ ...scope, dealId: close.dealId, evaluatedAt: at(40), ...overrides }) };
 }
+
+test('a scoped gap protects the affected claim and leaves unrelated instruments settleable', async () => {
+  const instrumentScopes = { EURUSD: ['currency:EUR', 'currency:USD'], GBPCHF: ['currency:GBP', 'currency:CHF'] };
+  const coverage = Object.values(instrumentScopes).flat().map(scope => ({ scope, from: +at(-60), to: +at(60) }));
+  const verification = {
+    relevanceVersion: CALENDAR_SCOPE_VERSION, instrumentScopes, coverage,
+    gaps: [{ scope: 'currency:USD', from: +at(0), to: +at(1) }],
+  };
+  const scopedSnapshot = snapshot([release], { verification, checksum: calendarSnapshotChecksum([release], verification) });
+  const forSymbol = symbol => fixture({
+    closeRow: { ...close, symbol }, openingRows: [{ ...opening, symbol }], positionRow: { ...position, symbol },
+    snapshots: [scopedSnapshot], relevanceResolver: resolveStagingEventRelevance,
+    coverageReader: async () => ({ requireScoped: true, relevanceVersion: CALENDAR_SCOPE_VERSION, references: [reference({ symbol })] }),
+  });
+  assert.equal((await forSymbol('EURUSD').evaluate()).status, 'REVIEW');
+  assert.equal((await forSymbol('GBPCHF').evaluate()).status, 'NON_QUALIFYING');
+  scopedSnapshot.verification = { ...verification, gaps: [] };
+  assert.equal((await forSymbol('GBPCHF').evaluate()).status, 'REVIEW');
+});
+
+test('authoritative reconciliation resolves a held trade without backdating the publication', async () => {
+  const verification = {
+    relevanceVersion: CALENDAR_SCOPE_VERSION,
+    instrumentScopes: { EURUSD: ['currency:EUR', 'currency:USD'] },
+    coverage: [], gaps: [],
+    history: {
+      reviewedAt: +at(20),
+      coverage: ['currency:EUR', 'currency:USD'].map(scope => ({ scope, from: +at(-20), to: +at(19) })),
+      gaps: [], events: [release],
+    },
+  };
+  const snapshots = [snapshot([], { verification, checksum: calendarSnapshotChecksum([], verification) })];
+  const historical = { _id: 'calendar-v1', publishedAt: at(22), freshUntil: at(50), dataStatus: 'FRESH' };
+  const { evaluate } = fixture({
+    snapshots, relevanceResolver: resolveStagingEventRelevance,
+    coverageReader: async () => ({ requireScoped: true, relevanceVersion: CALENDAR_SCOPE_VERSION, references: [], historical }),
+  });
+  const result = await evaluate();
+  assert.equal(result.status, 'QUALIFYING');
+  assert.equal(result.matchedEvents[0].heldAcrossRelease, true);
+  assert.equal(result.captureReferences[0].kind, 'AUTHORITATIVE_REVIEW');
+  assert.equal(result.captureReferences[0].observedAt, at(22).toISOString());
+  assert.equal((await evaluate({ evaluatedAt: at(21) })).status, 'REVIEW');
+});
 
 test('joins the scoped immutable close and opening fill to captured calendar evidence', async () => {
   const { calls, evaluate } = fixture({
