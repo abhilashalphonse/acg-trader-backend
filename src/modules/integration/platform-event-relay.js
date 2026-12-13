@@ -174,6 +174,7 @@ class PlatformEventRelay {
       tradingEnabled: Boolean(account.tradingEnabled),
       reason: metadataValue(account.metadata, 'lastControlReason'),
       breachedAt: account.breachedAt ? new Date(account.breachedAt).toISOString() : null,
+      ...(account.closedAt && { closedAt: new Date(account.closedAt).toISOString() }),
       balance: decimal(evidence?.balance ?? account?.state?.balance),
       equity: decimal(evidence?.equity ?? account?.state?.equity),
       floatingProfit: decimal(evidence?.floatingPnl ?? account?.state?.floatingPnl),
