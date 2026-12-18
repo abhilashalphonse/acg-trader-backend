@@ -21,6 +21,7 @@ const { calculateCommission: calculateTradingCommission, convertTradingCurrency 
 const { calculatePositionValuation } = require('./valuation-calculator');
 const { isInstantProduct, instantLeverageCap, INSTANT_MINIMUM_LOT } = require('./instant-execution-policy');
 const { validateInstantRiskForOpen } = require('./instant-risk-policy');
+const { WEEKEND_MARKED } = require('./weekend-marks');
 const {
   validatePreTradeRiskPolicy,
   validateActiveExposurePolicy,
@@ -28,7 +29,7 @@ const {
 
 function planMarketOpen({ account, instrument, quote, side, volume, stopLoss = null, takeProfit = null, riskBudget = null, nowMs = Date.now(), currencyConverter = null, exposure = null }) {
   validateAccountForOpen(account, instrument?.symbol, nowMs);
-  validateInstrumentForOpen(instrument);
+  validateInstrumentForOpen(instrument, account, quote, nowMs);
   assertInstrumentSessionOpen(instrument, nowMs);
   validateQuote(quote, instrument, nowMs);
 
@@ -99,6 +100,13 @@ function planMarketOpen({ account, instrument, quote, side, volume, stopLoss = n
     immediateOpeningPnl,
   });
 
+  if (account[WEEKEND_MARKED]) {
+    // Include spread and opening fees in the drawdown check before a fill.
+    const current = account.toObject ? account.toObject() : account;
+    const projected = { ...current, state: { ...current.state, ...projectedAccountState } };
+    if (isInstantProduct(account.metadata)) validateInstantRiskForOpen(projected, dayKeyInTimezone(new Date(nowMs), 'UTC'));
+    else validateChallengeRiskForOpen(projected, nowMs);
+  }
   if (compareDecimal(projectedAccountState.freeMargin, '0') < 0) {
     throw new AppError('Insufficient projected free margin for this order', {
       statusCode: 409,
@@ -295,8 +303,16 @@ function validateChallengeRiskForOpen(account, nowMs = Date.now()) {
 }
 
 function validateAccountForClose(account) { if (!account) throw new AppError('Trading account was not found', { statusCode: 404, code: 'ACCOUNT_NOT_FOUND' }); }
-function validateInstrumentForOpen(instrument) {
+function validateInstrumentForOpen(instrument, account, quote, nowMs) {
   if (!instrument) throw new AppError('Instrument was not found', { statusCode: 404, code: 'INSTRUMENT_NOT_FOUND' });
+  if (account?.[WEEKEND_MARKED] && instrument.assetClass !== 'CRYPTO') {
+    throw new AppError('Only crypto exposure is available with weekend closing marks', { statusCode: 409, code: 'WEEKEND_CRYPTO_ONLY' });
+  }
+  if (account?.[WEEKEND_MARKED] && (!Number.isSafeInteger(quote?.providerTimestampMs)
+      || quote.symbol !== instrument.symbol || quote.sessionOpen === false
+      || Math.abs(nowMs - quote.providerTimestampMs) > Number(instrument.maxQuoteAgeMs || 5000))) {
+    throw new AppError('A current crypto quote is required', { statusCode: 503, code: 'QUOTE_STALE' });
+  }
   if (instrument.status !== 'ACTIVE') throw new AppError('Instrument is not available for execution', { statusCode: 409, code: 'INSTRUMENT_NOT_ACTIVE', details: { status: instrument.status } });
   if (instrument.executionEnabled !== true) throw new AppError('Execution is disabled for this instrument', { statusCode: 409, code: 'INSTRUMENT_EXECUTION_DISABLED' });
 }

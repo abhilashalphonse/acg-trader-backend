@@ -278,6 +278,7 @@ class MarginStopOutEngine {
           positions,
           account,
           quoteStore: this.quoteStore,
+          weekendMarks: this.valuationEngine?.closingConverter?.weekendMarks,
           currencyConverter: this.currencyConverter,
           nowMs,
         });
@@ -451,8 +452,10 @@ function evaluateChallengePrecedence(account, valuation) {
   });
 }
 
-function rankStopOutPositions({ positions, account, quoteStore, currencyConverter = null, nowMs = Date.now() }) {
-  return positions.map(position => {
+function rankStopOutPositions({ positions, account, quoteStore, currencyConverter = null, weekendMarks = null, nowMs = Date.now() }) {
+  // Closed positions still count in equity and used margin. Liquidate only
+  // executable positions and retry if none remain until the market reopens.
+  return positions.filter(position => !weekendMarks?.get(position.symbol, nowMs)).map(position => {
     const quote = quoteStore?.get?.(position.symbol);
     const valuation = calculatePositionValuation({ position, quote });
     if (valuation.valuationStatus !== 'LIVE' || valuation.floatingPnl == null) {

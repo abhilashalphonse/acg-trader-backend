@@ -41,7 +41,7 @@ function planPendingOrder({
   pendingExposure = null,
 }) {
   validateAccountForOpen(account, instrument?.symbol, nowMs);
-  validateInstrumentForOpen(instrument);
+  validateInstrumentForOpen(instrument, account, quote, nowMs);
   validateLiveQuote(quote, instrument, nowMs);
 
   const normalizedType = normalizeType(type);

@@ -6,6 +6,7 @@ const { addDecimal, subtractDecimal } = require('../../shared/decimal/decimal');
 const { TradingAccount } = require('../accounts/trading-account.model');
 const { Position } = require('./position.model');
 const { isInstantProduct } = require('./instant-execution-policy');
+const { WEEKEND_MARKED } = require('./weekend-marks');
 const {
   calculatePositionValuation,
   aggregateAccountValuation,
@@ -17,6 +18,7 @@ class ValuationEngine {
     eventBus,
     quoteStore,
     currencyConverter = null,
+    closingConverter = null,
     marketPriority = null,
     logger,
     accountModel = TradingAccount,
@@ -25,6 +27,8 @@ class ValuationEngine {
     this.eventBus = eventBus;
     this.quoteStore = quoteStore;
     this.currencyConverter = currencyConverter;
+    this.closingConverter = closingConverter;
+    this.markedSymbols = new Set();
     this.marketPriority = marketPriority;
     this.logger = logger;
     this.accountModel = accountModel;
@@ -63,6 +67,10 @@ class ValuationEngine {
       for (const position of openPositions) this.#storePosition(position);
       for (const position of openPositions) this.#revaluePosition(String(position._id), this.quoteStore.get(position.symbol), false);
       for (const accountId of accountIds) this.#recalculateAccount(accountId, false);
+      if (this.closingConverter) {
+        this.markTimer = setInterval(() => this.#safeEvent('weekend.marks', () => this.#refreshMarks()), 1000);
+        this.markTimer.unref?.();
+      }
       this.logger?.info({ openPositions: this.positions.size, accounts: this.accountBases.size }, 'Realtime valuation engine recovered');
     } catch (error) {
       this.#detachListeners();
@@ -72,6 +80,8 @@ class ValuationEngine {
   }
 
   async stop() {
+    clearInterval(this.markTimer);
+    this.markedSymbols.clear();
     if (!this.started) return;
     this.#detachListeners();
     this.started = false;
@@ -107,7 +117,8 @@ class ValuationEngine {
   health() {
     const statuses = { LIVE: 0, STALE: 0, WAITING: 0 };
     for (const valuation of this.accountValuations.values()) statuses[valuation.valuationStatus] = (statuses[valuation.valuationStatus] || 0) + 1;
-    return { started: this.started, openPositions: this.positions.size, accounts: this.accountValuations.size, statuses };
+    const weekendMarkedAccounts = [...this.accountValuations.values()].filter(v => v.weekendCloseSymbols?.length).length;
+    return { started: this.started, openPositions: this.positions.size, accounts: this.accountValuations.size, statuses, weekendMarkedAccounts };
   }
 
   getPositionSnapshot(positionId) {
@@ -139,7 +150,7 @@ class ValuationEngine {
     return {
       positionValuations,
       valuation: {
-        ...aggregateAccountValuation({ account: normalizeAccount(account), positionValuations, currencyConverter: this.currencyConverter, nowMs: valuedAtMs }),
+        ...aggregateAccountValuation({ account: normalizeAccount(account), positionValuations, currencyConverter: this.currencyConverter, closingConverter: this.closingConverter, nowMs: valuedAtMs }),
         financialRevision: Number(account.financialRevision || 0), sequence: ++this.sequence, valuedAtMs,
       },
     };
@@ -206,6 +217,7 @@ class ValuationEngine {
         account,
         positionValuations: this.#valuationsForAccount(accountId),
         currencyConverter: this.currencyConverter,
+        closingConverter: this.closingConverter,
         nowMs: Date.now(),
       }),
       financialRevision: documentRevision,
@@ -233,6 +245,11 @@ class ValuationEngine {
       });
     }
     if (!projection.complete) return projection;
+    if (projection.weekendCloseSymbols?.length) {
+      Object.defineProperty(account, WEEKEND_MARKED, { configurable: true, value: {
+        symbols: new Set(projection.weekendCloseSymbols), converter: this.closingConverter,
+      } });
+    } else delete account[WEEKEND_MARKED];
     if (projection.valuationStatus === 'LIVE' && isInstantProduct(account.metadata)
       && account.riskDayKey !== new Date().toISOString().slice(0, 10)) {
       this.scheduleAccountRevalue(account._id || account.id);
@@ -264,6 +281,21 @@ class ValuationEngine {
     this.eventBus.off('trading.position.updated', this.onPositionUpdated);
     this.eventBus.off('trading.position.closed', this.onPositionClosed);
     this.eventBus.off('trading.account.updated', this.onAccountUpdated);
+  }
+  // A session can close or reopen without another tick. Reprice affected
+  // accounts at the transition. Transaction projections always recheck now.
+  #refreshMarks() {
+    const now = Date.now();
+    const symbols = new Set([...this.positionsBySymbol.keys(), ...this.accountsByConversionSymbol.keys()]);
+    const next = new Set();
+    for (const symbol of symbols) {
+      const active = Boolean(this.closingConverter.weekendMarks.get(symbol, now));
+      if (active) next.add(symbol);
+      if (active === this.markedSymbols.has(symbol)) continue;
+      for (const id of this.positionsBySymbol.get(symbol) || []) this.scheduleAccountRevalue(this.positions.get(id)?.accountId);
+      for (const id of this.accountsByConversionSymbol.get(symbol) || []) this.scheduleAccountRevalue(id);
+    }
+    this.markedSymbols = next;
   }
   #handleQuote(quote) {
     if (!quote?.symbol) return;
@@ -369,6 +401,7 @@ class ValuationEngine {
         account: base,
         positionValuations: this.#valuationsForAccount(accountId),
         currencyConverter: this.currencyConverter,
+        closingConverter: this.closingConverter,
         nowMs: Date.now(),
       }),
       financialRevision: Number(base.financialRevision || 0),

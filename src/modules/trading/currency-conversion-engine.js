@@ -6,7 +6,8 @@ const { normalizeDecimal, multiplyDecimal, divideDecimal, compareDecimal } = req
 let defaultEngine = null;
 
 class CurrencyConversionEngine {
-  constructor({ quoteStore, symbols = [], maxQuoteAgeMs = 10000 } = {}) {
+  constructor({ quoteStore, symbols = [], maxQuoteAgeMs = 10000, weekendMarks = null } = {}) {
+    this.weekendMarks = weekendMarks;
     this.quoteStore = quoteStore;
     this.symbols = new Set((symbols || []).map(symbol => normalizePair(symbol)).filter(Boolean));
     this.maxQuoteAgeMs = Number(maxQuoteAgeMs) || 10000;
@@ -48,7 +49,7 @@ class CurrencyConversionEngine {
   #symbolAvailable(symbol) { return !this.symbols.size || this.symbols.has(symbol); }
   #quote(symbol, nowMs) {
     const quote = this.quoteStore?.get?.(symbol);
-    if (!quote || quote.isStale) return null;
+    if (!quote || quote.isStale) return this.weekendMarks?.get(symbol, nowMs) || null;
     const bid = Number(quote.bid); const ask = Number(quote.ask);
     if (!Number.isFinite(bid) || !Number.isFinite(ask) || bid <= 0 || ask <= 0) return null;
     const receivedAtMs = Number(quote.receivedAtMs);

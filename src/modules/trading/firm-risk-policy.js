@@ -12,6 +12,7 @@ const {
 } = require('../../shared/decimal/decimal');
 const { normalizeSymbol } = require('../market-data/market.utils');
 const { calculateCommission } = require('./trading-costs');
+const { WEEKEND_MARKED } = require('./weekend-marks');
 const { isInstantProduct, instantMarginUsageCap } = require('./instant-execution-policy');
 
 const ACG_STANDARD_RISK_POLICY = Object.freeze({
@@ -182,6 +183,17 @@ function calculatePositionStopRiskAmount({
   nowMs = Date.now(),
 }) {
   if (position?.stopLoss === null || position?.stopLoss === undefined || position?.stopLoss === '') return null;
+
+  // Existing position stop risk and commission are liabilities. Convert on
+  // the loss side of the book, scoped to this account's marked positions.
+  const marks = account?.[WEEKEND_MARKED];
+  if (marks?.symbols.has(position.symbol)) {
+    currencyConverter = {
+      convert(amount, from, to, options) {
+        return subtractDecimal('0', marks.converter.convert(subtractDecimal('0', amount), from, to, options));
+      },
+    };
+  }
 
   const positionInstrument = instrument || {
     contractSize: position.contractSize,

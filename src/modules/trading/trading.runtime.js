@@ -46,16 +46,20 @@ const { WeekendHoldingEngine } = require('./weekend-holding.engine');
 const { WeekendActionService } = require('./weekend-action.service');
 const { PolicyControlService } = require('./policy-control.service');
 const { PolicyMetricsService } = require('./policy-metrics.service');
+const { WeekendMarks } = require('./weekend-marks');
 
 function createTradingRuntime({ marketRuntime }) {
   const eventBus = marketRuntime.eventBus;
   const commandQueue = new AccountCommandQueue();
   const idempotencyService = new IdempotencyService();
-  const currencyConversionEngine = new CurrencyConversionEngine({ quoteStore: marketRuntime.quoteStore, symbols: marketRuntime.symbols, maxQuoteAgeMs: env.market.defaultMaxQuoteAgeMs });
+  const conversionOptions = { quoteStore: marketRuntime.quoteStore, symbols: marketRuntime.symbols, maxQuoteAgeMs: env.market.defaultMaxQuoteAgeMs };
+  const currencyConversionEngine = new CurrencyConversionEngine(conversionOptions);
+  const weekendMarks = new WeekendMarks(marketRuntime);
+  const closingConverter = new CurrencyConversionEngine({ ...conversionOptions, weekendMarks });
   setDefaultCurrencyConversionEngine(currencyConversionEngine);
 
   const marketPriority = { retain: marketRuntime.retainPriority, release: marketRuntime.releasePriority };
-  const valuationEngine = new ValuationEngine({ quoteStore: marketRuntime.quoteStore, eventBus, currencyConverter: currencyConversionEngine, marketPriority, logger });
+  const valuationEngine = new ValuationEngine({ quoteStore: marketRuntime.quoteStore, eventBus, currencyConverter: currencyConversionEngine, closingConverter, marketPriority, logger });
   const platformEventRelay = new PlatformEventRelay({
     eventBus,
     enabled: env.platformEvents.enabled,

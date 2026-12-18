@@ -38,6 +38,7 @@ function calculatePositionValuation({ position, quote }) {
     ...normalized,
     closePrice,
     floatingPnl,
+    quoteProviderTimestampMs: quote.providerTimestampMs ?? null,
     quoteSequence: quote?.sequence ?? null,
     quoteReceivedAtMs: quote?.receivedAtMs ?? null,
     quoteSource: quote?.source ?? null,
@@ -46,13 +47,14 @@ function calculatePositionValuation({ position, quote }) {
   };
 }
 
-function aggregateAccountValuation({ account, positionValuations = [], currencyConverter = null, nowMs = Date.now() }) {
+function aggregateAccountValuation({ account, positionValuations = [], currencyConverter = null, closingConverter = null, nowMs = Date.now() }) {
   const balance = decimalValue(account?.state?.balance, '0');
   let floatingPnl = '0';
   let usedMargin = '0';
   let hasUnpriced = false;
   let hasStale = false;
   const staleSymbols = new Set();
+  const weekendCloseSymbols = new Set();
 
   const accountCurrency = String(account?.currency || '').toUpperCase();
   for (const valuation of positionValuations) {
@@ -63,15 +65,22 @@ function aggregateAccountValuation({ account, positionValuations = [], currencyC
       staleSymbols.add(valuation.symbol);
       continue;
     }
+    // Keep individual positions stale/non-executable. Accept a mark only for
+    // the same provider tick and side used to compute this cached P&L.
+    const mark = valuation.valuationStatus === 'STALE' && valuation.status === 'OPEN'
+      ? closingConverter?.weekendMarks?.get(valuation.symbol, nowMs) : null;
+    const marked = mark && mark.providerTimestampMs === valuation.quoteProviderTimestampMs
+      && Number(valuation.closePrice) === (valuation.side === 'BUY' ? mark.bid : mark.ask);
     try {
-      const converted = convertPnl(valuation.floatingPnl, pnlCurrency, accountCurrency, currencyConverter, nowMs);
+      const converted = convertPnl(valuation.floatingPnl, pnlCurrency, accountCurrency, marked ? closingConverter : currencyConverter, nowMs);
       floatingPnl = addDecimal(floatingPnl, converted);
     } catch {
       hasUnpriced = true;
       staleSymbols.add(valuation.symbol);
       continue;
     }
-    if (valuation.valuationStatus !== 'LIVE') {
+    if (marked) weekendCloseSymbols.add(valuation.symbol);
+    else if (valuation.valuationStatus !== 'LIVE') {
       hasStale = true;
       staleSymbols.add(valuation.symbol);
     }
@@ -99,6 +108,7 @@ function aggregateAccountValuation({ account, positionValuations = [], currencyC
     valuationStatus,
     complete,
     staleSymbols: [...staleSymbols].sort(),
+    ...(weekendCloseSymbols.size ? { weekendCloseSymbols: [...weekendCloseSymbols].sort() } : {}),
   };
 }
 
