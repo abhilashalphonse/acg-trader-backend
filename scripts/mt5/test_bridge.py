@@ -29,6 +29,23 @@ class ClockTest(unittest.TestCase):
         self.assertEqual(clock.utc_ms(clock.broker_ms(after)), after)
 
 
+class VolumeTest(unittest.TestCase):
+    def test_broker_tick_volume_is_separate_from_real_volume(self):
+        stamp = milliseconds("2026-03-08T09:00:00")
+        terminal = Terminal("terminal.exe", "test", BrokerClock(0))
+        rows = [dict(time=stamp // 1000, open=10, high=11, low=9, close=10,
+                     tick_volume=512, real_volume=0)]
+        with patch("bridge.mt5.symbol_info_tick", return_value=SimpleNamespace(time_msc=stamp + 1100), create=True), patch("bridge.mt5.copy_rates_from_pos", return_value=rows, create=True):
+            bar = terminal.bars("EURUSD", "1h", 1, None)[0]
+            self.assertEqual(bar["brokerTickVolume"], 512)
+            self.assertIsNone(bar["providerVolume"])
+            self.assertEqual(bar["brokerTicksThroughMs"], stamp + 1100)
+            rows[0].update(tick_volume=0, real_volume=15)
+            bar = terminal.bars("EURUSD", "1h", 1, None)[0]
+            self.assertIsNone(bar["brokerTickVolume"])
+            self.assertEqual(bar["providerVolume"], 15)
+
+
 class CursorTest(unittest.TestCase):
     def test_dense_second_paginates_without_losing_same_millisecond_ticks(self):
         second = 1796814424000

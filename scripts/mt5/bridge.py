@@ -175,7 +175,13 @@ class Terminal:
 
     def bars(self, symbol, timeframe, limit, before_ms):
         mt5_timeframe = TIMEFRAMES[timeframe]
+        # Capture the quote already included in the live history snapshot
+        # so the engine can replay buffered prices without counting it twice.
+        through_ms = None
         if before_ms is None:
+            latest = mt5.symbol_info_tick(symbol)
+            if latest is not None and latest.time_msc > 0:
+                through_ms = self.clock.utc_ms(latest.time_msc)
             rows = mt5.copy_rates_from_pos(symbol, mt5_timeframe, 0, limit)
         else:
             cutoff = datetime.fromtimestamp(self.clock.broker_ms(before_ms - 1) // 1000, timezone.utc)
@@ -185,17 +191,23 @@ class Terminal:
             if code <= -10000:
                 self.close()
             raise BrokerUnavailable(f"Broker history is unavailable ({code})")
-        return [
+        bars = [
             {
                 "openTimeMs": stamp,
                 "open": float(row["open"]), "high": float(row["high"]),
                 "low": float(row["low"]), "close": float(row["close"]),
                 "providerVolume": int(row["real_volume"]) if row["real_volume"] > 0 else None,
+                # Broker price updates, never traded quantity. A missing count
+                # cannot be reconstructed from OHLC or a partial live session.
+                "brokerTickVolume": int(row["tick_volume"]) if row["tick_volume"] > 0 else None,
             }
             for row in rows
             if (stamp := self.clock.utc_ms(int(row["time"]) * 1000)) is not None
             and (before_ms is None or stamp < before_ms)
         ]
+        if bars and through_ms is not None and through_ms >= bars[-1]["openTimeMs"]:
+            bars[-1]["brokerTicksThroughMs"] = through_ms
+        return bars
 
 
 class BridgeServer(HTTPServer):

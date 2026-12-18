@@ -32,6 +32,8 @@ function aggregateCanonicalUtcBars(sourceBars, timeframe) {
       high,
       low,
       close,
+      brokerTickVolume: raw?.brokerTickVolume,
+      brokerTicksThroughMs: raw?.brokerTicksThroughMs,
       providerVolume: raw?.providerVolume == null ? null : Number(raw.providerVolume),
     });
   }
@@ -51,6 +53,7 @@ function aggregateCanonicalUtcBars(sourceBars, timeframe) {
         close: bar.close,
         providerVolume: 0,
         providerVolumeComplete: true,
+        brokerTickVolume: 0,
         sourceBarCount: 0,
         canonicalUtc: true,
       };
@@ -62,6 +65,14 @@ function aggregateCanonicalUtcBars(sourceBars, timeframe) {
     }
 
     aggregate.sourceBarCount += 1;
+    aggregate.brokerTicksThroughMs = bar.brokerTicksThroughMs;
+    // Ignore duplicate source timestamps via byTime. Never turn partial
+    // broker coverage into a complete H4, D1 or W1 count.
+    if (aggregate.brokerTickVolume != null && Number.isSafeInteger(bar.brokerTickVolume) && bar.brokerTickVolume > 0) {
+      aggregate.brokerTickVolume += bar.brokerTickVolume;
+    } else {
+      aggregate.brokerTickVolume = null;
+    }
     if (Number.isFinite(bar.providerVolume) && bar.providerVolume >= 0) {
       aggregate.providerVolume += bar.providerVolume;
     } else {
@@ -77,7 +88,9 @@ function aggregateCanonicalUtcBars(sourceBars, timeframe) {
       high: bar.high,
       low: bar.low,
       close: bar.close,
+      ...(Number.isSafeInteger(bar.brokerTickVolume) ? { brokerTickVolume: bar.brokerTickVolume } : {}),
       providerVolume: bar.providerVolumeComplete ? bar.providerVolume : null,
+      ...(Number.isSafeInteger(bar.brokerTicksThroughMs) ? { brokerTicksThroughMs: bar.brokerTicksThroughMs } : {}),
       sourceBarCount: bar.sourceBarCount,
       canonicalUtc: true,
       closeTimeMs: bar.openTimeMs + stepMs,

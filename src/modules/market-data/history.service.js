@@ -71,10 +71,20 @@ function trailingMissingRun(bars, selector) {
   return count;
 }
 
+function brokerTicks(bar) {
+  return Number.isSafeInteger(bar?.brokerTickVolume) && bar.brokerTickVolume > 0
+    ? bar.brokerTickVolume : null;
+}
+
 function chooseVolumeMode(bars, timeframe = null) {
-  const usable = (Array.isArray(bars) ? bars : [])
-    .filter(bar => !bar.synthetic && bar?.complete !== false);
-  if (!usable.length) return 'unavailable';
+  const observations = (Array.isArray(bars) ? bars : []).filter(bar => bar && !bar.synthetic);
+  const usable = observations.filter(bar => bar.complete !== false);
+  // A socket subscription hydrates only the last two candles. Preserve
+  // exchange units when every MT5 bar has both volume fields.
+  if (observations.length && observations.every(bar => bar.provider === 'mt5'
+    && brokerTicks(bar) != null && positiveNumber(bar.providerVolume) != null)) return 'provider';
+  if (!usable.length) return observations.some(bar => bar.provider === 'mt5' && brokerTicks(bar) != null)
+    ? 'tick' : 'unavailable';
 
   const providerPositive = usable.filter(bar => positiveNumber(bar.providerVolume) != null).length;
   const tickPositive = usable.filter(bar => positiveNumber(bar.tickCount) != null).length;
@@ -95,6 +105,10 @@ function chooseVolumeMode(bars, timeframe = null) {
     && recentProviderGap <= 2;
 
   if (providerHealthy) return 'provider';
+
+  // MT5 history includes the broker's complete bucket count. Unlike local
+  // tickCount it spans server restarts and is safe on longer intervals.
+  if (usable.some(bar => bar.provider === 'mt5' && brokerTicks(bar) != null)) return 'tick';
 
   if (timeframe && !TICK_VOLUME_FALLBACK_TIMEFRAMES.includes(timeframe)) return 'unavailable';
 
@@ -117,7 +131,24 @@ function chooseVolumeMode(bars, timeframe = null) {
 }
 
 function applyVolumeMode(bars, mode) {
-  return bars.map(bar => serializeCandle({ ...bar, volumeMode: mode }));
+  return bars.map(bar => {
+    if (mode === 'tick' && bar.provider === 'mt5' && !bar.synthetic) {
+      const count = brokerTicks(bar);
+      if (count != null) {
+        const candle = serializeCandle({ ...bar, tickCount: count, volumeMode: 'tick' });
+        if (Number.isSafeInteger(bar.brokerTicksThroughMs) && bar.brokerTicksThroughMs >= bar.openTimeMs
+          && bar.brokerTicksThroughMs < bar.closeTimeMs) {
+          // Private to hydration. Leave the client candle schema unchanged.
+          Object.defineProperty(candle, 'brokerTicksThroughMs', { value: bar.brokerTicksThroughMs });
+        }
+        return candle;
+      }
+      if (!TICK_VOLUME_FALLBACK_TIMEFRAMES.includes(bar.timeframe) || !(bar.tickCount > 0)) {
+        return serializeCandle({ ...bar, volumeMode: 'unavailable' });
+      }
+    }
+    return serializeCandle({ ...bar, volumeMode: mode });
+  });
 }
 
 class MarketHistoryService {
@@ -334,6 +365,8 @@ class MarketHistoryService {
         close: bar.close,
         tickCount: Number(local?.tickCount || 0),
         providerVolume: bar.providerVolume,
+        brokerTickVolume: provider === 'mt5' ? brokerTicks(bar) : null,
+        brokerTicksThroughMs: bar.brokerTicksThroughMs,
         complete: snapshotComplete,
         synthetic: false,
         source: bar.canonicalUtc ? 'CANONICAL_BACKFILL' : 'BACKFILL',

@@ -221,7 +221,11 @@ class CandleEngine {
           candle.lastEventSequence = eventSequence;
         }
 
-        candle.tickCount += 1;
+        // MT5 history may already include some buffered events.
+        // Price ordering is independent of the volume watermark.
+        if (candle.brokerTicksThroughMs == null || tick.timeMs > candle.brokerTicksThroughMs) {
+          candle.tickCount += 1;
+        }
         if (providerVolumeDelta != null) {
           candle.providerVolume = Number(candle.providerVolume || 0) + providerVolumeDelta;
         }
@@ -435,6 +439,7 @@ class CandleEngine {
       // observed before hydration started.
       close: numeric(existing?.close) ?? historyClose,
       tickCount: Math.max(Number(historyBar?.tickCount || 0), Number(existing?.tickCount || 0)),
+      brokerTicksThroughMs: historyBar?.brokerTicksThroughMs ?? null,
       providerVolume: existingProviderVolume,
       complete: false,
       synthetic: false,
@@ -539,6 +544,10 @@ class CandleEngine {
       && sameNumber(previous.low, candle.low)
       && sameNumber(previous.close, candle.close)
       && sameNumber(previous.providerVolume, candle.providerVolume)
+      // A finalized MT5 count may correct a partial live bucket even
+      // when OHLC and exchange volume did not change.
+      && !(candle.provider === 'mt5' && candle.volumeMode === 'tick'
+        && (previous.volumeMode !== 'tick' || previous.tickCount !== candle.tickCount))
     ) {
       return serializeCandle(previous);
     }
