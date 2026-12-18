@@ -9,6 +9,7 @@ const { TIMEFRAME_MS, candleBucketOpenTimeMs } = require('../market.constants');
 const NATIVE_TIMEFRAMES = new Set(['1m', '5m', '15m', '30m', '1h']);
 const AGGREGATED_TIMEFRAMES = new Set(['4h', '1d', '1w']);
 const MAX_SOURCE_BARS = 5000;
+const MAX_SOURCE_PAGES = 24;
 const SUBSCRIPTION_BATCH = 32;
 
 class Mt5Adapter extends EventEmitter {
@@ -78,17 +79,22 @@ class Mt5Adapter extends EventEmitter {
     let before = cursor == null ? null : candleBucketOpenTimeMs(cursor - 1, timeframe) + TIMEFRAME_MS[timeframe];
     let bars = [];
     const barsPerTarget = TIMEFRAME_MS[timeframe] / TIMEFRAME_MS['1h'];
-    for (let page = 0; page < 24; page += 1) {
+    for (let page = 0; page < MAX_SOURCE_PAGES; page += 1) {
       const count = Math.min(MAX_SOURCE_BARS, (safeLimit + 1) * barsPerTarget);
       const batch = await this.#fetchBars(providerSymbol, '1h', count, before);
       if (!batch.length) break;
       sourceBars.push(...batch);
       bars = aggregateCanonicalUtcBars(sourceBars, timeframe).filter(bar => cursor == null || bar.openTimeMs < cursor);
-      if (batch.length < count) break;
-      // The oldest bucket after a full page can include only part of its H1 history.
+      // The bridge skips ambiguous DST hours. A short page (e.g. 4999 of
+      // 5000) can still have older data. Continue from the actual first hour
+      // until the oldest requested bucket is covered on its left edge.
+      if (batch.length < count && batch.length < barsPerTarget) break;
+      if (bars.length <= safeLimit && page + 1 < MAX_SOURCE_PAGES) {
+        before = batch[0].openTimeMs;
+        continue;
+      }
       bars = bars.slice(1);
-      if (bars.length >= safeLimit) break;
-      before = batch[0].openTimeMs;
+      break;
     }
     return bars.slice(-safeLimit);
   }

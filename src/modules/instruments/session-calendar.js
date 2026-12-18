@@ -5,6 +5,10 @@ const { AppError } = require('../../shared/errors/app-error');
 const WEEKDAY = Object.freeze({ SUN: 0, MON: 1, TUE: 2, WED: 3, THU: 4, FRI: 5, SAT: 6 });
 
 function isInstrumentSessionOpen(instrument, nowMs = Date.now()) {
+  return sessionOpenAt(instrument, nowMs, null);
+}
+
+function sessionOpenAt(instrument, nowMs, windowsByDate) {
   if (!instrument) return false;
   if (instrument.status && instrument.status !== 'ACTIVE') return false;
 
@@ -15,10 +19,14 @@ function isInstrumentSessionOpen(instrument, nowMs = Date.now()) {
   if (holidays.includes(dateKey) && !instrument.sessionOverrides?.some(item => item.date === dateKey)) return false;
 
   if (instrument.sessionOverrides?.length) {
-    const windows = [...sessionWindowsOnDate(instrument, local), ...sessionWindowsOnDate(instrument, addLocalCalendarDays(local, -1))];
     const override = instrument.sessionOverrides.find(item => item.date === dateKey);
     if (override?.closed) return false;
     if (!override && !instrument.tradingSessions?.length) return true;
+    let windows = windowsByDate?.get(dateKey);
+    if (!windows) {
+      windows = [...sessionWindowsOnDate(instrument, local), ...sessionWindowsOnDate(instrument, addLocalCalendarDays(local, -1))];
+      windowsByDate?.set(dateKey, windows);
+    }
     return windows.some(window => nowMs >= window.openMs && nowMs < window.closeMs);
   }
   const sessions = Array.isArray(instrument.tradingSessions) ? instrument.tradingSessions : [];
@@ -58,13 +66,19 @@ function assertInstrumentSessionOpen(instrument, nowMs = Date.now()) {
   });
 }
 
+const formatters = new Map();
 function zonedParts(nowMs, timezone) {
-  const formatter = new Intl.DateTimeFormat('en-US', {
-    timeZone: timezone,
-    year: 'numeric', month: '2-digit', day: '2-digit',
-    hour: '2-digit', minute: '2-digit', hourCycle: 'h23',
-    weekday: 'short',
-  });
+  let formatter = formatters.get(timezone);
+  if (!formatter) {
+    formatter = new Intl.DateTimeFormat('en-US', {
+      timeZone: timezone,
+      year: 'numeric', month: '2-digit', day: '2-digit',
+      hour: '2-digit', minute: '2-digit', hourCycle: 'h23',
+      weekday: 'short',
+    });
+    if (formatters.size >= 64) formatters.clear();
+    formatters.set(timezone, formatter);
+  }
   const parts = Object.fromEntries(formatter.formatToParts(new Date(nowMs)).map(part => [part.type, part.value]));
   return {
     year: Number(parts.year), month: Number(parts.month), day: Number(parts.day),
@@ -231,7 +245,11 @@ function candleOverlapsInstrumentSession(instrument, openTimeMs, closeTimeMs) {
   const openMs = Number(openTimeMs);
   const closeMs = Number(closeTimeMs);
   if (!Number.isFinite(openMs) || !Number.isFinite(closeMs) || closeMs <= openMs) return true;
-  if (isInstrumentSessionOpen(instrument, openMs)) return true;
+  // Sunday UTC candles often open during the weekend and end in session.
+  // Check both edges first. Keep override windows local to this one candle.
+  const windows = instrument?.sessionOverrides?.length ? new Map() : null;
+  const overlaps = ms => sessionOpenAt(instrument, ms, windows);
+  if (overlaps(openMs) || overlaps(closeMs - 1)) return true;
 
   // Session configuration is minute-granular. Probe minute boundaries through
   // the candle interval so higher-timeframe bars that contain the reopening
@@ -239,10 +257,10 @@ function candleOverlapsInstrumentSession(instrument, openTimeMs, closeTimeMs) {
   const minuteMs = 60 * 1000;
   const firstWholeMinute = Math.floor(openMs / minuteMs) * minuteMs + minuteMs;
   for (let probe = firstWholeMinute; probe < closeMs; probe += minuteMs) {
-    if (isInstrumentSessionOpen(instrument, probe)) return true;
+    if (overlaps(probe)) return true;
   }
 
-  return isInstrumentSessionOpen(instrument, closeMs - 1);
+  return false;
 }
 
 function parseClock(value) {

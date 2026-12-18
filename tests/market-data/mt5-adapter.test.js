@@ -87,6 +87,40 @@ test('rejects future-dated quotes and uses UTC hourly bars for broker daily hist
   assert.equal(historyRequests, 2);
 });
 
+test('weekly tick volume crosses a short DST page without truncating the oldest week', async () => {
+  const start = Date.UTC(2026, 2, 2);
+  const rows = Array.from({ length: 60 * 168 }, (_, i) => ({
+    openTimeMs: start + i * 3600000, open: 1, high: 1, low: 1, close: 1, brokerTickVolume: 2,
+  }));
+  let pages = 0;
+  const adapter = new Mt5Adapter({ url, historyUrl, token, fetchImpl: async target => {
+    const q = new URL(target).searchParams;
+    const before = Number(q.get('beforeMs')) || Infinity;
+    const bars = rows.filter(b => b.openTimeMs < before).slice(-Number(q.get('limit')));
+    if (++pages === 1) bars.splice(3000, 1);
+    return Response.json({ bars });
+  } });
+  const weeks = await adapter.fetchHistorical({ ...subscription, timeframe: '1w', limit: 50 });
+  assert.equal(pages, 2);
+  assert.equal(weeks.length, 50);
+  assert.equal(weeks[0].openTimeMs, start + 10 * 168 * 3600000);
+  assert.equal(weeks[0].brokerTickVolume, 336);
+  assert.equal(weeks.reduce((n, w) => n + w.brokerTickVolume, 0), (50 * 168 - 1) * 2);
+});
+
+test('history checks both edges and still finds a one-minute session inside a closed day', () => {
+  const { candleOverlapsInstrumentSession } = require('../../src/modules/instruments/session-calendar');
+  const metal = puPrimeSessionProfile('XAUUSD', 'XAUUSD.s');
+  const sunday = Date.UTC(2026, 11, 13);
+  metal.sessionOverrides = [{ date: '2026-12-25', closed: true }];
+  assert.ok(candleOverlapsInstrumentSession(metal, sunday, sunday + 86400000));
+  assert.ok(!candleOverlapsInstrumentSession(metal, sunday, sunday + 23 * 3600000));
+  metal.sessionOverrides = [{ date: '2026-12-13', sessions: [{ open: '10:59', close: '11:00' }] }];
+  assert.ok(candleOverlapsInstrumentSession(metal, sunday, sunday + 86400000));
+  metal.sessionOverrides[0].closed = true;
+  assert.ok(!candleOverlapsInstrumentSession(metal, sunday, sunday + 86400000));
+});
+
 test('verified PU Prime session starts track New York DST and Friday closes', () => {
   const forex = puPrimeSessionProfile('EURUSD', 'EURUSD.s');
   const index = puPrimeSessionProfile('US500', 'SP500.s');
