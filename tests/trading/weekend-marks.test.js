@@ -159,3 +159,31 @@ test('summer hours, gold Sunday reopen and holidays follow the instrument calend
   registry.set('XAUUSD',{ ...registry.get('XAUUSD'),tradingHolidays:['2026-07-10'] });
   assert.equal(weekendMarks.get('XAUUSD', tick+3600000),null);
 });
+
+test('empty weekend cache recovers the conversion leg without a client selecting it, and releases it once', async t => {
+  t.mock.method(Date, 'now', () => now);
+  const { engine, quotes, account } = fixture([fx,{ ...fx,_id:'f2' }]);
+  const book = new Map(quotes);
+  quotes.clear();
+  const retained = [], released = [];
+  engine.marketPriority = {
+    retain(symbol) {
+      retained.push(symbol);
+      if (book.has(symbol)) setImmediate(() => {
+        quotes.set(symbol, book.get(symbol));
+        engine.eventBus.emit('market.quote', book.get(symbol));
+      });
+    },
+    release(symbol) { released.push(symbol); },
+  };
+  await engine.start();
+  t.after(() => engine.stop());
+  assert.equal(engine.getAccountSnapshot('a').valuationStatus, 'WAITING');
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(engine.getAccountSnapshot('a').valuationStatus, 'LIVE');
+  assert.equal(engine.overlayAccountDocument(account,{requireLive:true}).freeMargin, '9392');
+  assert.equal(retained.filter(s => s === 'NZDUSD').length,1);
+  engine.replaceAccountState(account,[]);
+  await engine.stop();
+  assert.deepEqual(retained.sort(),released.sort());
+});

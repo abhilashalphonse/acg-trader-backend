@@ -86,6 +86,9 @@ class ValuationEngine {
     this.#detachListeners();
     this.started = false;
     for (const position of this.positions.values()) this.marketPriority?.release?.(position.symbol);
+    for (const symbols of this.conversionSymbolsByAccount.values()) {
+      for (const symbol of symbols) this.marketPriority?.release?.(symbol);
+    }
     this.positions.clear();
     this.positionValuations.clear();
     this.accountBases.clear();
@@ -380,6 +383,10 @@ class ValuationEngine {
       for (const symbol of conversionSymbols(pnlCurrency, accountCurrency)) next.add(symbol);
     }
 
+    // Closed FX books may send no ticks on reconnect. Request the last book
+    // for conversion legs as well as positions, once per account and leg.
+    for (const symbol of previous) if (!next.has(symbol)) this.marketPriority?.release?.(symbol);
+    for (const symbol of next) if (!previous.has(symbol)) this.marketPriority?.retain?.(symbol);
     if (next.size) this.conversionSymbolsByAccount.set(key, next);
     else this.conversionSymbolsByAccount.delete(key);
     for (const symbol of next) addIndex(this.accountsByConversionSymbol, symbol, key);
