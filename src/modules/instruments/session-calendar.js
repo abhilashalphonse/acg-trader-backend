@@ -8,6 +8,22 @@ function isInstrumentSessionOpen(instrument, nowMs = Date.now()) {
   return sessionOpenAt(instrument, nowMs, null);
 }
 
+// An empty index calendar does not mean 24/7. Use the broker's weekly
+// boundaries without fabricating intraday sessions, moving candle anchors
+// or changing the account's weekend holding policy.
+function indexWeekendClosed(symbol, timeMs) {
+  const ny = zonedParts(timeMs, 'America/New_York');
+  if (ny.weekday === WEEKDAY.FRI) return ny.hour >= (symbol === 'GER40' ? 16 : 17);
+  if (ny.weekday === WEEKDAY.SAT) return true;
+  if (ny.weekday !== WEEKDAY.SUN) return false;
+  if (symbol === 'GER40') {
+    // The German book restarts Monday at 00:15 UTC in both seasons.
+    const utc = new Date(timeMs);
+    return utc.getUTCDay() === WEEKDAY.SUN || (utc.getUTCHours() === 0 && utc.getUTCMinutes() < 15);
+  }
+  return ny.hour < 18;
+}
+
 function sessionOpenAt(instrument, nowMs, windowsByDate) {
   if (!instrument) return false;
   if (instrument.status && instrument.status !== 'ACTIVE') return false;
@@ -17,6 +33,9 @@ function sessionOpenAt(instrument, nowMs, windowsByDate) {
   const dateKey = `${local.year}-${pad(local.month)}-${pad(local.day)}`;
   const holidays = (instrument.tradingHolidays || []).map(String);
   if (holidays.includes(dateKey) && !instrument.sessionOverrides?.some(item => item.date === dateKey)) return false;
+  if (instrument.assetClass === 'INDEX' && !instrument.tradingSessions?.length
+    && !instrument.sessionOverrides?.some(item => item.date === dateKey)
+    && indexWeekendClosed(instrument.symbol, nowMs)) return false;
 
   if (instrument.sessionOverrides?.length) {
     const override = instrument.sessionOverrides.find(item => item.date === dateKey);

@@ -59,9 +59,9 @@ function createHarness({ onStreamRecovered = null, instrumentOverrides = {} } = 
   };
   const registry = {
     async load() {},
-    get(symbol) { return symbol === 'EURUSD' ? instrument : null; },
-    providerSymbol() { return 'EUR/USD'; },
-    providerSubscriptions() { return [{ symbol: 'EURUSD', providerSymbol: 'EUR/USD' }]; },
+    get(symbol) { return symbol === instrument.symbol ? instrument : null; },
+    providerSymbol() { return instrument.providerSymbol; },
+    providerSubscriptions() { return [{ symbol: instrument.symbol, providerSymbol: instrument.providerSymbol }]; },
   };
   const logger = { info() {}, warn() {}, debug() {} };
   const gateway = new MarketGateway({
@@ -70,13 +70,32 @@ function createHarness({ onStreamRecovered = null, instrumentOverrides = {} } = 
     quoteStore,
     candleEngine,
     eventBus,
-    symbols: ['EURUSD'],
+    symbols: [instrument.symbol],
     staleCheckMs: 100000,
     logger,
     onStreamRecovered,
   });
   return { adapter, quoteStore, eventBus, feedStates, processedTicks, gateway, instrument };
 }
+
+test('recovering the last Friday index book on Saturday cannot publish an open market', async t => {
+  t.mock.method(Date, 'now', () => Date.parse('2026-12-19T12:00Z'));
+  const { gateway, adapter, quoteStore, processedTicks, eventBus } = createHarness({
+    instrumentOverrides: { symbol:'US100', providerSymbol:'NAS100.s', assetClass:'INDEX' },
+  });
+  const events = [];
+  eventBus.on('market.quote', quote => events.push(quote));
+  await gateway.start();
+  t.after(() => gateway.stop());
+  const friday = Date.parse('2026-12-18T21:59:59Z');
+  adapter.emit('price', { symbol:'US100', providerSymbol:'NAS100.s', price:25000,
+    providerTimestampMs:friday, quoteOnly:true });
+  assert.equal(quoteStore.get('US100').providerTimestampMs, friday);
+  assert.equal(quoteStore.get('US100').sessionOpen, false);
+  assert.equal(events.at(-1).sessionOpen, false);
+  assert.equal(gateway.status().symbols[0].sessionOpen, false);
+  assert.equal(processedTicks.length,0);
+});
 
 test('builds deterministic synthetic bid/ask from instrument policy', async () => {
   const { adapter, quoteStore, gateway } = createHarness();

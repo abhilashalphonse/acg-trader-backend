@@ -489,7 +489,11 @@ class MarketGateway {
     const previousState = this.symbolStates.get(symbol);
     this.subscriptionErrors.delete(symbol);
     const quoteOnly = raw.quoteOnly === true;
-    const quote = this.quoteStore.set(tick);
+    // A REST recovery may return Friday's last in-session index price on
+    // Saturday. Keep its original time, but don't publish it as open now.
+    const closedIndexSnapshot = quoteOnly && instrument.assetClass === 'INDEX'
+      && sessionOpen && !this.#sessionOpenAt(instrument, Date.now());
+    const quote = this.quoteStore.set(closedIndexSnapshot ? { ...tick, sessionOpen: false } : tick);
     this.#setSymbolState(symbol, tick.isStale ? 'STALE' : 'LIVE');
 
     // Quotes may continue to arrive while the configured trading session is

@@ -8,6 +8,7 @@ const {
   assertPositiveDecimal,
 } = require('../../shared/decimal/decimal');
 const { normalizeSymbol } = require('../market-data/market.utils');
+const { assertInstrumentSessionOpen } = require('../instruments/session-calendar');
 const {
   validateAccountForOpen,
   validateInstrumentForOpen,
@@ -42,6 +43,7 @@ function planPendingOrder({
 }) {
   validateAccountForOpen(account, instrument?.symbol, nowMs);
   validateInstrumentForOpen(instrument, account, quote, nowMs);
+  if (instrument.assetClass === 'INDEX') assertInstrumentSessionOpen(instrument, nowMs);
   validateLiveQuote(quote, instrument, nowMs);
 
   const normalizedType = normalizeType(type);
