@@ -17,6 +17,7 @@ const { Deal } = require('./deal.model');
 const { Position } = require('./position.model');
 const { AccountLedger } = require('./account-ledger.model');
 const { AccountCommandQueue } = require('./account-command-queue');
+const { isUnknownCommitResult } = require('./mongo-transaction');
 const { IdempotencyService } = require('./idempotency.service');
 const {
   planMarketOpen,
@@ -117,10 +118,11 @@ class PendingOrderService {
     });
   }
 
-  async placePendingOrder(command) {
+  async placePendingOrder(command, { tenantId = null } = {}) {
     const normalized = normalizePlaceCommand(command);
     const reservation = await this.idempotencyService.reserve({
       accountId: normalized.accountId,
+      tenantId,
       scope: 'PENDING_CREATE',
       key: normalized.clientOrderId,
       payload: normalized,
@@ -199,7 +201,7 @@ class PendingOrderService {
           const completed = await this.idempotencyService.complete(
             reservation.record._id,
             { resourceType: 'ORDER', resourceId: order.orderId, response },
-            { session },
+            { session, leaseExpiresAt: reservation.record.leaseExpiresAt, placement: true },
           );
           if (!completed) throw new AppError('Idempotency record could not be completed', { statusCode: 409, code: 'IDEMPOTENCY_STATE_CONFLICT' });
           return response;
@@ -209,7 +211,9 @@ class PendingOrderService {
       this.#emit('trading.order.pending', result.order);
       return { ...result, idempotentReplay: false };
     } catch (error) {
-      await this.#recordFailure(reservation.record._id, error);
+      if (!isUnknownCommitResult(error)) {
+        await this.#recordFailure(reservation.record._id, error, { leaseExpiresAt: reservation.record.leaseExpiresAt, placement: true });
+      }
       throw error;
     }
   }
@@ -518,7 +522,7 @@ class PendingOrderService {
     }
   }
 
-  async #recordFailure(recordId, error) {
+  async #recordFailure(recordId, error, options) {
     try {
       await this.idempotencyService.fail(recordId, {
         failureCode: error?.code || 'COMMAND_FAILED',
@@ -529,7 +533,7 @@ class PendingOrderService {
             message: error?.message || 'Internal server error',
           },
         },
-      });
+      }, options);
     } catch (failureError) {
       this.logger?.error({ err: failureError, originalError: error }, 'Failed to record pending-order idempotency failure');
     }

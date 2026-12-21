@@ -183,7 +183,9 @@ class MarketOrderService {
       });
       return this.#decorateResponse(result.response, normalized.accountId, false);
     } catch (error) {
-      await timeAsync(timing, 'failure_record', () => this.#recordFailure(reservation.record._id, error));
+      if (!isUnknownCommitResult(error)) {
+        await timeAsync(timing, 'failure_record', () => this.#recordFailure(reservation.record._id, error, reservation.record.leaseExpiresAt, true));
+      }
       throw translateTransactionError(error);
     }
   }
@@ -496,7 +498,7 @@ class MarketOrderService {
     await timeAsync(
       timing,
       'idempotency_complete',
-      () => this.#completeReservation(reservation.record._id, order.orderId, response, session),
+      () => this.#completeReservation(reservation.record._id, order.orderId, response, session, reservation.record.leaseExpiresAt, true),
     );
     return { response, events: openEvents(response) };
   }
@@ -635,16 +637,16 @@ class MarketOrderService {
     };
   }
 
-  async #completeReservation(recordId, resourceId, response, session, leaseExpiresAt) {
+  async #completeReservation(recordId, resourceId, response, session, leaseExpiresAt, placement = false) {
     const completed = await this.idempotencyService.complete(
       recordId,
       { resourceType: 'ORDER', resourceId, response },
-      { session, leaseExpiresAt },
+      { session, leaseExpiresAt, placement },
     );
     if (!completed) throw new AppError('Idempotency record could not be completed', { statusCode: 409, code: 'IDEMPOTENCY_STATE_CONFLICT' });
   }
 
-  async #recordFailure(recordId, error, leaseExpiresAt) {
+  async #recordFailure(recordId, error, leaseExpiresAt, placement = false) {
     try {
       const translated = translateTransactionError(error);
       await this.idempotencyService.fail(recordId, {
@@ -657,7 +659,7 @@ class MarketOrderService {
             details: translated.details,
           },
         },
-      }, { leaseExpiresAt });
+      }, { leaseExpiresAt, placement });
     } catch (failureError) {
       this.logger?.error({ err: failureError, originalError: error }, 'Failed to record idempotent trading command failure');
     }

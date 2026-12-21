@@ -17,7 +17,7 @@ const idempotencyRecordSchema = new Schema({
   resourceId: { type: String, default: null },
   response: { type: Schema.Types.Mixed, default: null },
   failureCode: { type: String, default: null },
-  expiresAt: { type: Date, required: true, default: () => new Date(Date.now() + 7 * 24 * 60 * 60 * 1000) },
+  expiresAt: { type: Date, required() { return this.state !== 'FAILED' || this.retryable !== false; }, default: () => new Date(Date.now() + 7 * 24 * 60 * 60 * 1000) },
 }, { timestamps: true, optimisticConcurrency: true });
 
 applyTenantScope(idempotencyRecordSchema);

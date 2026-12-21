@@ -5,6 +5,7 @@ const { rateLimit } = require('express-rate-limit');
 const { z } = require('zod');
 const { AppError } = require('../../shared/errors/app-error');
 const { requireTraderSession, requireAccountGrant } = require('../auth/auth.middleware');
+const { executionStatus, placementScope } = require('./execution-recovery.service');
 const { Order } = require('./order.model');
 const { Position } = require('./position.model');
 const { TradingAccount } = require('../accounts/trading-account.model');
@@ -49,6 +50,22 @@ function createTradingRouter(runtime, authService) {
     keyGenerator: req => `session:${req.traderPrincipal.sessionId}`,
   }));
 
+  const recoveryQuery = z.object({ scope: z.enum(['MARKET_OPEN', 'PENDING_CREATE']) }).strict();
+  const recoveryHandler = finalize => async (req, res) => {
+    res.set('Cache-Control', 'no-store');
+    const accountId = parseObjectId(req.params.accountId);
+    requireAccountGrant(req.traderPrincipal, accountId);
+    const clientOrderId = parse(z.string().max(128).refine(id => Boolean(placementScope(id))), req.params.clientOrderId);
+    const { scope } = parse(recoveryQuery, req.query);
+    const tenantId = req.traderPrincipal.tenantId;
+    res.json(await executionStatus({ tenantId, accountId, clientOrderId, scope }, finalize));
+  };
+  const recoveryPath = '/accounts/:accountId/execution-status/:clientOrderId';
+  router.get(recoveryPath, rateLimit({
+    windowMs: 60_000, limit: 90, keyGenerator: req => `recovery:${req.traderPrincipal.sessionId}`,
+  }), recoveryHandler(false));
+  router.post(`${recoveryPath}/finalize`, recoveryHandler(true));
+
   router.get('/accounts/:accountId/valuation', async (req, res) => { const accountId = parseObjectId(req.params.accountId); requireAccountGrant(req.traderPrincipal, accountId); const valuation = await runtime.valuationEngine.getOrLoadAccountSnapshot(accountId); if (!valuation) throw new AppError('Trading account was not found', { statusCode: 404, code: 'ACCOUNT_NOT_FOUND' }); res.json(valuation); });
   router.get('/positions/:positionId/valuation', async (req, res) => { const positionId = parseObjectId(req.params.positionId); const accountId = await positionAccountId(positionId, req.traderPrincipal.tenantId); requireAccountGrant(req.traderPrincipal, accountId); const valuation = runtime.valuationEngine.getPositionSnapshot(positionId); if (!valuation) throw new AppError('Open position valuation was not found', { statusCode: 404, code: 'POSITION_VALUATION_NOT_FOUND' }); res.json(valuation); });
   router.get('/accounts/:accountId/orders/pending', async (req, res) => { const accountId = parseObjectId(req.params.accountId); requireAccountGrant(req.traderPrincipal, accountId); res.json({ orders: await runtime.pendingOrderService.listPendingOrders(accountId) }); });
@@ -86,7 +103,7 @@ function createTradingRouter(runtime, authService) {
     });
     res.status(result.idempotentReplay ? 200 : 201).json(result);
   });
-  router.post('/orders/pending', async (req, res) => { const command = parse(pendingSchema, req.body); requireAccountGrant(req.traderPrincipal, command.accountId); await assertCustomerTradingWritable(command.accountId); await runtime.tradingPermissionPolicyService.assertExposureIncreaseAllowed({ accountId: command.accountId, symbol: command.symbol, action: 'PENDING_CREATE', referenceId: command.clientOrderId }); const result = await runtime.pendingOrderService.placePendingOrder(command); res.status(result.idempotentReplay ? 200 : 201).json(result); });
+  router.post('/orders/pending', async (req, res) => { const command = parse(pendingSchema, req.body); requireAccountGrant(req.traderPrincipal, command.accountId); await assertCustomerTradingWritable(command.accountId); await runtime.tradingPermissionPolicyService.assertExposureIncreaseAllowed({ accountId: command.accountId, symbol: command.symbol, action: 'PENDING_CREATE', referenceId: command.clientOrderId }); const result = await runtime.pendingOrderService.placePendingOrder(command, { tenantId: req.traderPrincipal.tenantId }); res.status(result.idempotentReplay ? 200 : 201).json(result); });
   // Amending an existing pending entry is allowed during a restriction window.
   // The trigger path remains authoritative and will not create fresh exposure
   // while enforcement is active; cancellation is always allowed as risk reduction.
