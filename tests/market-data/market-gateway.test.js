@@ -566,3 +566,88 @@ test('health snapshot has a server timestamp comparable to symbol status events'
   assert.ok(status.timestamp >= before && status.timestamp <= after);
   assert.equal(status.symbols[0].symbol, 'EURUSD');
 });
+
+function sparseFx(t) {
+  const h = createHarness({ instrumentOverrides: {
+    symbol: 'USDNOK', provider: 'mt5', providerSymbol: 'USDNOK.s', maxQuoteAgeMs: 40000, softQuoteAgeMs: 10000,
+  } });
+  let now = Date.parse('2026-12-27T22:03:00Z');
+  t.mock.method(Date, 'now', () => now);
+  const tick = (price, extra = {}) => ({ source: 'mt5', provider: 'mt5', symbol: 'USDNOK', providerSymbol: 'USDNOK.s',
+    price, bid: price, ask: price + 0.02, providerTimestampMs: now, ...extra });
+  let latest;
+  h.adapter.fetchLatestPrice = async args => {
+    h.adapter.latestCalls++;
+    assert.deepEqual(args, { provider: 'mt5', providerSymbol: 'USDNOK.s' });
+    return { ...latest, source: 'mt5-rest' };
+  };
+  h.send = (elapsed, price, extra) => {
+    now += elapsed;
+    latest = tick(price, extra);
+    h.adapter.emit('price', latest);
+    return latest;
+  };
+  h.drain = () => new Promise(resolve => setImmediate(resolve));
+  t.after(() => h.gateway.stop());
+  return h;
+}
+
+test('sparse MT5 forex jumps recover from a matching quote without replaying quarantined ticks', async t => {
+  const h = sparseFx(t);
+  await h.gateway.start();
+  h.send(0, 9.95725);
+  h.send(20000, 9.91877);
+  await h.drain();
+  assert.equal(h.adapter.latestCalls, 0);
+  assert.equal(h.quoteStore.get('USDNOK').price, 9.95725);
+  const confirmation = h.send(40000, 9.91877);
+  await h.drain();
+  const recovered = h.quoteStore.get('USDNOK');
+  assert.equal(h.adapter.latestCalls, 1);
+  assert.equal(recovered.providerTimestampMs, confirmation.providerTimestampMs);
+  assert.equal(recovered.price, 9.91877);
+  assert.equal(recovered.source, 'mt5-rest');
+  assert.equal(recovered.isStale, false);
+  assert.equal(h.processedTicks.length, 1);
+  h.send(20000, 9.9188);
+  assert.equal(h.processedTicks.length, 2);
+});
+
+for (const mode of ['unrelated', 'duplicate', 'expired', 'replay', 'mismatch', 'old snapshot', 'wrong symbol', 'timeout', 'error', 'disconnect', 'overtaken']) {
+  test('sparse FX recovery rejects ' + mode, async t => {
+    const h = sparseFx(t);
+    await h.gateway.start();
+    h.send(0, 9.95725);
+    const first = h.send(20000, 9.91877);
+    const read = h.adapter.fetchLatestPrice;
+    h.adapter.fetchLatestPrice = async args => {
+      const result = await read(args);
+      if (mode === 'mismatch') result.ask += 0.001;
+      if (mode === 'old snapshot') result.providerTimestampMs--;
+      if (mode === 'wrong symbol') result.providerSymbol = 'USDSEK.s';
+      if (mode === 'timeout') t.mock.method(Date, 'now', () => result.providerTimestampMs + 6000);
+      if (mode === 'error') throw Error('unavailable');
+      if (mode === 'disconnect') h.adapter.emit('connection', { state: 'DISCONNECTED' });
+      if (mode === 'overtaken') h.send(10, 9.95726);
+      return result;
+    };
+    h.send(mode === 'expired' ? 100000 : 40000, mode === 'unrelated' ? 10.1 : 9.91877,
+      mode === 'duplicate' ? { providerTimestampMs: first.providerTimestampMs } : { quoteOnly: mode === 'replay' });
+    await h.drain();
+    assert.equal(h.adapter.latestCalls, ['unrelated', 'duplicate', 'expired', 'replay'].includes(mode) ? 0 : 1);
+    assert.equal(h.quoteStore.get('USDNOK').price, mode === 'overtaken' ? 9.95726 : 9.95725);
+    assert.equal(h.gateway.recoveryInFlight.size, 0);
+  });
+}
+
+test('sparse FX never requests a refresh while the session is closed', async t => {
+  const h = sparseFx(t);
+  h.instrument.tradingSessions = [{ days: [1], open: '09:00', close: '17:00' }];
+  await h.gateway.start();
+  h.send(0, 9.95725);
+  h.send(20000, 9.91877);
+  h.send(40000, 9.91877);
+  await h.drain();
+  assert.equal(h.adapter.latestCalls, 0);
+  assert.equal(h.processedTicks.length, 0);
+});
