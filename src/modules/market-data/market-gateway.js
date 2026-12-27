@@ -382,6 +382,41 @@ class MarketGateway {
     }
   }
 
+  #recheckSparseFx(symbol, instrument, candidate) {
+    const current = this.quoteStore.get(symbol);
+    const now = Date.now();
+    if (!current || this.#quoteAgeMs(current) <= instrument.softQuoteAgeMs ||
+        !this.#sessionOpenAt(instrument, now) || !this.#sessionOpenAt(instrument, candidate.providerTimestampMs) ||
+        this.subscriptionErrors.has(symbol) || this.providerOutages.has('mt5') || this.streamOutage ||
+        this.recoveryInFlight.has(symbol) || now - (this.lastRecoveryAttemptAt.get(symbol) || 0) < RECOVERY_COOLDOWN_MS) return;
+    this.lastRecoveryAttemptAt.set(symbol, now);
+
+    // Check the separate latest-quote endpoint. A cache hit for an older tick,
+    // a different book, a new stream event, or a disconnect invalidates the check.
+    const task = Promise.resolve()
+      .then(() => this.adapter.fetchLatestPrice({ provider: 'mt5', providerSymbol: instrument.providerSymbol }))
+      .then(snapshot => {
+        const at = Date.now();
+        if (this.staleTimer && this.tickSanityFilter.stillPending(symbol, candidate) &&
+            !this.subscriptionErrors.has(symbol) && !this.streamOutage && !this.providerOutages.has('mt5') &&
+            this.#sessionOpenAt(instrument, at) && snapshot?.source === 'mt5-rest' &&
+            snapshot.providerSymbol === instrument.providerSymbol &&
+            snapshot.providerTimestampMs === candidate.providerTimestampMs &&
+            snapshot.providerTimestampMs > current.providerTimestampMs &&
+            snapshot.providerTimestampMs <= at && at - snapshot.providerTimestampMs <= Math.min(5000, instrument.maxQuoteAgeMs) &&
+            snapshot.price === candidate.price && snapshot.bid === candidate.bid && snapshot.ask === candidate.ask &&
+            Number.isFinite(snapshot.bid) && snapshot.bid > 0 && Number.isFinite(snapshot.ask) && snapshot.ask >= snapshot.bid) {
+          this.#onPrice({ ...snapshot, symbol, quoteOnly: true });
+        }
+        return this.quoteStore.get(symbol);
+      })
+      .catch(() => this.quoteStore.get(symbol))
+      .finally(() => {
+        if (this.recoveryInFlight.get(symbol) === task) this.recoveryInFlight.delete(symbol);
+      });
+    this.recoveryInFlight.set(symbol, task);
+  }
+
   #onPrice(raw) {
     const receivedAtMs = Date.now();
     const symbol = normalizeSymbol(raw.symbol);
@@ -402,6 +437,7 @@ class MarketGateway {
     });
 
     if (!sanity.accepted.length) {
+      if (sanity.recheck) this.#recheckSparseFx(symbol, instrument, sanity.recheck);
       if (sanity.reason === 'QUARANTINED' || sanity.reason === 'REPLACED_QUARANTINE') {
         this.logger?.debug?.({
           symbol,

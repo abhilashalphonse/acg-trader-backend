@@ -94,7 +94,9 @@ class TickSanityFilter {
       };
     }
 
+    let expired = null;
     if (state.pending && receivedAtMs - state.pending.receivedAtMs > this.maxPendingAgeMs) {
+      expired = state.pending;
       state.rejected += 1;
       state.pending = null;
     }
@@ -114,7 +116,18 @@ class TickSanityFilter {
 
       state.pending = { raw, receivedAtMs, price, threshold, anchor, providerTimestampMs: timestamp };
       state.quarantined += 1;
-      return { accepted: [], reason: 'QUARANTINED', threshold };
+      // An expired candidate is never published. Two distinct, coherent live
+      // MT5 FX observations can justify asking the terminal for a new snapshot.
+      const recheck = expired && instrument?.assetClass === 'FOREX' && instrument.provider === 'mt5'
+        && [expired.raw, raw].every(t => t.source === 'mt5' && !t.quoteOnly &&
+          t.providerSymbol === instrument.providerSymbol && Number.isSafeInteger(t.providerTimestampMs))
+        && timestamp > expired.providerTimestampMs && timestamp - expired.providerTimestampMs <= 90_000
+        && receivedAtMs - expired.receivedAtMs <= 90_000
+        && Math.abs(expired.receivedAtMs - expired.providerTimestampMs) <= 5000
+        && Math.abs(receivedAtMs - timestamp) <= 5000
+        && Math.sign(price - anchor) === Math.sign(expired.price - anchor)
+        && Math.abs(price - expired.price) <= expired.threshold * this.confirmationBandFraction;
+      return { accepted: [], reason: 'QUARANTINED', threshold, ...(recheck && { recheck: raw }) };
     }
 
     const pending = state.pending;
@@ -165,6 +178,10 @@ class TickSanityFilter {
     state.pending = { raw, receivedAtMs, price, threshold, anchor, providerTimestampMs: timestamp };
     state.quarantined += 1;
     return { accepted: [], reason: 'REPLACED_QUARANTINE', threshold };
+  }
+
+  stillPending(symbol, raw) {
+    return !!raw && this.states.get(symbol)?.pending?.raw === raw;
   }
 
   resetPending(symbol = null) {
