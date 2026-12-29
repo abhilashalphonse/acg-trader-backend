@@ -131,7 +131,7 @@ test('shutdown detaches the listener and discards an in-flight provider response
   await f.close();
 });
 
-test('scope is limited to completed Twelve Data forex M5 and the queue is bounded', async () => {
+test('unsupported instruments and incomplete bars are ignored and the queue is bounded', async () => {
   const f = fixture();
   try {
     f.at(closeTimeMs);
@@ -151,6 +151,142 @@ test('scope is limited to completed Twelve Data forex M5 and the queue is bounde
     f.worker.enqueue({ ...candle, symbol: 'EURUSD' });
     assert.equal(f.worker.status().pending, 1);
     assert.equal(f.worker.status().dropped, 1);
+  } finally { await f.close(); }
+});
+
+function mt5Fixture(fetchHistorical) {
+  const f = fixture(fetchHistorical);
+  const registry = f.worker.instrumentRegistry;
+  const get = registry.get;
+  registry.get = symbol => ({ ...get(symbol), provider: 'mt5', assetClass: symbol === 'XAUUSD' ? 'METAL' : 'FOREX' });
+  registry.providerSymbol = symbol => symbol + '.s';
+  return f;
+}
+
+test('MT5 timer accepts the last poll, then rolls immediately on a new broker bucket', async t => {
+  const f = mt5Fixture();
+  let flush;
+  t.mock.method(global, 'setInterval', fn => { flush = fn; return { unref() {} }; });
+  t.mock.method(Date, 'now', () => closeTimeMs + 200);
+  try {
+    f.engine.start();
+    const tick = (offset, price) => f.engine.processTick({
+      symbol: 'GBPUSD', timeMs: closeTimeMs + offset, price, source: 'mt5',
+    });
+    tick(-487, 1.27268);
+    flush();
+    assert.equal(f.engine.getLastClosed('GBPUSD', '5m'), null);
+    tick(-172, 1.27266);
+    tick(-59, 1.27263);
+    tick(78, 1.27267);
+    const closed = f.engine.getLastClosed('GBPUSD', '5m');
+    assert.equal(closed.close, 1.27263);
+    assert.equal(closed.low, 1.27263);
+    assert.equal(f.engine.getCurrent('GBPUSD', '5m').open, 1.27267);
+    Date.now.mock.mockImplementation(() => closeTimeMs + 301000);
+    flush();
+    assert.equal(f.engine.getCurrent('GBPUSD', '5m'), null);
+    assert.equal(f.engine.getLastClosed('GBPUSD', '5m').close, 1.27267);
+  } finally { await f.close(); }
+});
+
+for (const [symbol, price, low, next] of [
+  ['GBPUSD', 1.27263, 1.27260, 1.27264],
+  ['USDJPY', 162.749, 162.740, 162.620],
+  ['XAUUSD', 3542.87, 3542.84, 3546.70],
+]) {
+  test('MT5 ' + symbol + ' repairs only the matching closed bar and preserves a real gap', async () => {
+    const bar = { openTimeMs, open: price, high: price, low, close: low, brokerTickVolume: 12, providerVolume: null };
+    const f = mt5Fixture(async () => [{ ...bar, openTimeMs: openTimeMs - 300000 }, bar]);
+    try {
+      f.at(closeTimeMs);
+      f.engine.processTick({symbol, timeMs: openTimeMs, price, source: 'mt5'});
+      f.engine.processTick({symbol, timeMs: closeTimeMs + 1, price: next, source: 'mt5'});
+      const current = f.engine.getCurrent(symbol, '5m');
+      f.at(closeTimeMs + 15000);
+      await f.worker.runDue();
+      assert.deepEqual(f.requests, [{provider: 'mt5', providerSymbol: symbol + '.s',
+        timeframe: '5m', limit: 2, beforeMs: closeTimeMs}]);
+      assert.equal(f.corrected.length, 1);
+      for (const field of ['open', 'high', 'low', 'close']) {
+        assert.equal(f.corrected[0][field], bar[field]);
+        assert.equal(f.persisted.at(-1)[field], bar[field]);
+      }
+      assert.equal(f.corrected[0].displayVolume, 12);
+      assert.equal(f.corrected[0].provider, 'mt5');
+      assert.equal(f.corrected[0].synthetic, false);
+      assert.equal(current.open, next);
+      assert.deepEqual(f.engine.getCurrent(symbol, '5m'), current);
+      f.at(closeTimeMs + 75000);
+      await f.worker.runDue();
+      assert.equal(f.corrected.length, 1);
+      assert.deepEqual(f.invalidated, [[symbol, '5m']]);
+    } finally { await f.close(); }
+  });
+}
+
+test('MT5 partial history crossing a boundary allows the final tick to arrive', async t => {
+  const f = mt5Fixture();
+  t.mock.method(Date, 'now', () => closeTimeMs + 200);
+  try {
+    const token = f.engine.beginHydration('GBPUSD', '5m');
+    f.engine.completeHydration(token, {...providerBar, closeTimeMs, provider: 'mt5', complete: false});
+    f.engine.processTick({symbol: 'GBPUSD', timeMs: closeTimeMs - 12, price: 1.3247, source: 'mt5'});
+    f.engine.flushExpired(closeTimeMs + 1200);
+    assert.equal(f.engine.getLastClosed('GBPUSD', '5m').close, 1.3247);
+    assert.equal(f.engine.getLastClosed('GBPUSD', '5m').open, providerBar.open);
+  } finally { await f.close(); }
+});
+
+test('MT5 discards a pending correction if the broker mapping changes', async () => {
+  const f = mt5Fixture(async () => [providerBar]);
+  try {
+    f.at(closeTimeMs);
+    f.engine.processTick({symbol: 'GBPUSD', timeMs: openTimeMs, price: 1.27263, source: 'mt5'});
+    f.engine.flushExpired(closeTimeMs + 2000);
+    f.worker.instrumentRegistry.providerSymbol = () => 'GBPUSD.alt';
+    f.at(closeTimeMs + 15000); await f.worker.runDue();
+    assert.equal(f.worker.status().dropped, 1);
+    assert.equal(f.corrected.length, 0);
+    assert.equal(f.engine.getLastClosed('GBPUSD', '5m').close, 1.27263);
+  } finally { await f.close(); }
+});
+
+test('MT5 preserves real volume units on a broker count revision', async () => {
+  const bar = {openTimeMs, open: 1.27295, high: 1.27295, low: 1.27295, close: 1.27295,
+    providerVolume: 42, brokerTickVolume: 5};
+  const f = mt5Fixture(async () => [bar]);
+  try {
+    f.at(closeTimeMs);
+    f.engine.processTick({symbol: 'GBPUSD', timeMs: openTimeMs, price: bar.open, source: 'mt5'});
+    f.engine.flushExpired(closeTimeMs + 2000);
+    f.at(closeTimeMs + 15000); await f.worker.runDue();
+    bar.brokerTickVolume = 6;
+    f.at(closeTimeMs + 75000); await f.worker.runDue();
+    assert.equal(f.corrected.at(-1).volumeMode, 'provider');
+    assert.equal(f.corrected.at(-1).displayVolume, 42);
+    assert.equal(f.corrected.at(-1).tickCount, 6);
+  } finally { await f.close(); }
+});
+
+test('MT5 rejects duplicate and synthetic bars, then accepts a tick-count-only correction', async () => {
+  const bar = {openTimeMs, open: 1.27295, high: 1.27295, low: 1.27295, close: 1.27295, brokerTickVolume: 5};
+  let response = [bar, bar];
+  const f = mt5Fixture(async () => response);
+  try {
+    f.at(closeTimeMs);
+    f.engine.processTick({symbol: 'GBPUSD', timeMs: openTimeMs, price: bar.open, source: 'mt5'});
+    f.engine.flushExpired(closeTimeMs + 2000);
+    f.at(closeTimeMs + 15000); await f.worker.runDue();
+    response = [{...bar, synthetic: true}];
+    f.at(closeTimeMs + 75000); await f.worker.runDue();
+    assert.equal(f.corrected.length, 0);
+    response = [bar];
+    f.at(closeTimeMs + 180000); await f.worker.runDue();
+    assert.equal(f.corrected.length, 1);
+    assert.equal(f.corrected[0].tickCount, 5);
+    assert.equal(f.corrected[0].close, bar.close);
+    assert.equal(f.engine.getCurrent('GBPUSD', '5m'), null);
   } finally { await f.close(); }
 });
 

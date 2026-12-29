@@ -44,7 +44,11 @@ class ClosedCandleReconciler {
   enqueue(candle) {
     if (!this.running || candle?.timeframe !== '5m' || candle.complete !== true) return;
     const instrument = this.instrumentRegistry.get(candle.symbol);
-    if (instrument?.provider !== 'twelve-data' || instrument.assetClass !== 'FOREX') return;
+    const provider = instrument?.provider;
+    const twelveDataFx = provider === 'twelve-data' && instrument.assetClass === 'FOREX';
+    const mt5 = provider === 'mt5' && ['FOREX', 'METAL'].includes(instrument.assetClass)
+      && candle.provider === 'mt5' && !candle.synthetic;
+    if (!twelveDataFx && !mt5) return;
     const openTimeMs = Number(candle.openTimeMs);
     const closeTimeMs = openTimeMs + TIMEFRAME_MS['5m'];
     if (!Number.isFinite(openTimeMs) || openTimeMs % TIMEFRAME_MS['5m'] !== 0 || closeTimeMs > this.now()) return;
@@ -55,7 +59,8 @@ class ClosedCandleReconciler {
       this.logger?.warn?.({ symbol: candle.symbol, openTimeMs }, 'Closed candle reconciliation queue is full');
       return;
     }
-    this.pending.set(key, { key, candle: { ...candle, openTimeMs, closeTimeMs },
+    this.pending.set(key, { key, provider, providerSymbol: this.instrumentRegistry.providerSymbol(candle.symbol),
+      candle: { ...candle, openTimeMs, closeTimeMs },
       attempt: 0, dueAt: closeTimeMs + this.delaysMs[0] });
   }
 
@@ -70,31 +75,45 @@ class ClosedCandleReconciler {
   }
 
   async process(job) {
-    const { candle } = job;
+    const { candle, provider, providerSymbol } = job;
     let success = false;
     try {
       this.counters.requests += 1;
       // Bypass partial history caches. The exclusive cursor prevents selecting
       // the new active candle even if publication is delayed beyond a rollover.
       const bars = await this.adapter.fetchHistorical({
-        provider: 'twelve-data', providerSymbol: this.instrumentRegistry.providerSymbol(candle.symbol),
+        provider, providerSymbol,
         timeframe: candle.timeframe, limit: 2, beforeMs: candle.closeTimeMs,
       });
       if (!this.running) return;
-      const bar = bars.find(item => Number(item.openTimeMs) === candle.openTimeMs);
+      if (this.instrumentRegistry.get(candle.symbol)?.provider !== provider
+        || this.instrumentRegistry.providerSymbol(candle.symbol) !== providerSymbol) {
+        this.pending.delete(job.key);
+        this.counters.dropped += 1;
+        return;
+      }
+      const matches = bars.filter(item => Number(item.openTimeMs) === candle.openTimeMs);
+      const bar = matches.length === 1 ? matches[0] : null;
       const ohlc = bar && [bar.open, bar.high, bar.low, bar.close];
-      if (!bar || bar.complete === false || !ohlc.every(value => value != null && String(value).trim() !== '' && Number.isFinite(Number(value)) && Number(value) > 0)
+      if (!bar || bar.synthetic || bar.complete === false || !ohlc.every(value => value != null && String(value).trim() !== '' && Number.isFinite(Number(value)) && Number(value) > 0)
         || Number(bar.low) > Math.min(Number(bar.open), Number(bar.close))
         || Number(bar.high) < Math.max(Number(bar.open), Number(bar.close))) {
         throw new Error('Final provider candle is missing or invalid');
       }
-      this.invalidateHistory(candle.symbol, candle.timeframe);
-      const previous = job.appliedBar || candle;
+      const hasBrokerCount = provider === 'mt5' && Number.isSafeInteger(bar.brokerTickVolume)
+        && bar.brokerTickVolume > 0;
+      const lastClosed = this.candleEngine.getLastClosed?.(candle.symbol, candle.timeframe);
+      const previous = lastClosed?.openTimeMs === candle.openTimeMs ? lastClosed : job.appliedBar || candle;
+      const tickCount = hasBrokerCount ? bar.brokerTickVolume : previous.tickCount;
+      const volumeMode = hasBrokerCount
+        ? (Number(bar.providerVolume) > 0 ? 'provider' : 'tick') : previous.volumeMode;
       const unchanged = !previous.synthetic && ['open', 'high', 'low', 'close', 'providerVolume']
-        .every(field => (previous[field] ?? null) === (bar[field] ?? null));
+        .every(field => (previous[field] ?? null) === (bar[field] ?? null))
+        && previous.tickCount === tickCount && previous.volumeMode === volumeMode;
+      if (!unchanged || provider === 'twelve-data') this.invalidateHistory(candle.symbol, candle.timeframe);
       const result = unchanged ? previous : await this.candleEngine.reconcileCompletedCandle(candle.symbol, candle.timeframe, {
-        ...candle, ...bar, tickCount: candle.tickCount,
-        closeTimeMs: candle.closeTimeMs, provider: 'twelve-data', complete: true,
+        ...candle, ...bar, tickCount, volumeMode,
+        closeTimeMs: candle.closeTimeMs, provider, complete: true,
       }, { reason: 'provider-close-reconciliation' });
       if (!result) throw new Error('Closed candle correction was not applied');
       job.appliedBar = result;

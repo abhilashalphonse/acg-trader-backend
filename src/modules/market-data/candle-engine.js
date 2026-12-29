@@ -15,6 +15,9 @@ const { isInstrumentSessionOpen, sessionAlignedBucketOpenTimeMs } = require('../
 // Synthetic continuity is intentionally limited to short intraday charts.
 // H1/H4/D1/W1 must represent real provider/tick OHLC only.
 const DEFAULT_SYNTHETIC_TIMEFRAMES = Object.freeze(['1s', '5s', '15s', '30s', '1m', '5m', '15m', '30m']);
+// Allow the last MT5 poll to arrive before wall-clock finalization. A tick
+// in the next bucket still rolls the bar immediately, using broker time.
+const MT5_POLL_GRACE_MS = 1000;
 
 async function persistCandleToMongo(candle) {
   const openTime = new Date(candle.openTimeMs);
@@ -75,7 +78,7 @@ class CandleEngine {
 
   start() {
     if (this.flushTimer) return;
-    this.flushTimer = setInterval(() => this.flushExpired(Date.now()), this.flushIntervalMs);
+    this.flushTimer = setInterval(() => this.flushExpired(Date.now(), MT5_POLL_GRACE_MS), this.flushIntervalMs);
     this.flushTimer.unref?.();
   }
 
@@ -255,7 +258,7 @@ class CandleEngine {
     if (emit) this.#emitUpdate(state.current);
   }
 
-  flushExpired(nowMs) {
+  flushExpired(nowMs, mt5GraceMs = 0) {
     for (const state of this.states.values()) {
       // Never finalize a bucket while its provider snapshot is in flight.
       // Ticks for this timeframe are buffered and must be replayed before the
@@ -266,6 +269,7 @@ class CandleEngine {
 
       let safety = 0;
       while (state.current && nowMs >= state.current.closeTimeMs && safety <= this.maxSyntheticGapBars + 1) {
+        if (state.current.provider === 'mt5' && nowMs < state.current.closeTimeMs + mt5GraceMs) break;
         this.#closeCurrent(state);
         safety += 1;
 
@@ -384,7 +388,11 @@ class CandleEngine {
         }
       }
       while (index < buffered.length) replay(buffered[index++]);
-      if (seededBucket != null && state.current && state.current.closeTimeMs <= Date.now()) this.#closeCurrent(state);
+      if (seededBucket != null && state.current) {
+        // A pre-close history request can return while the final poll is still in flight.
+        const grace = state.current.provider === 'mt5' && historyBar?.complete !== true ? MT5_POLL_GRACE_MS : 0;
+        if (state.current.closeTimeMs + grace <= Date.now()) this.#closeCurrent(state);
+      }
       if (state.current) this.#emitUpdate(state.current);
     } finally {
       hydration.resolveDone?.();
@@ -546,8 +554,8 @@ class CandleEngine {
       && sameNumber(previous.providerVolume, candle.providerVolume)
       // A finalized MT5 count may correct a partial live bucket even
       // when OHLC and exchange volume did not change.
-      && !(candle.provider === 'mt5' && candle.volumeMode === 'tick'
-        && (previous.volumeMode !== 'tick' || previous.tickCount !== candle.tickCount))
+      && !(candle.provider === 'mt5' && ['tick', 'provider'].includes(candle.volumeMode)
+        && (previous.volumeMode !== candle.volumeMode || previous.tickCount !== candle.tickCount))
     ) {
       return serializeCandle(previous);
     }
