@@ -1,4 +1,5 @@
 'use strict';
+const twoStep = require('./two-step-exposure');
 const { assertPermissionContract } = require('./trading-permission-contract');
 
 const crypto = require('crypto');
@@ -169,6 +170,7 @@ class AccountControlService {
             riskDayKey: input.riskDayKey,
             riskTimezone: input.riskTimezone,
             metadata: input.metadata,
+            ...twoStep.provision(input),
           });
 
           await created.save({ session });
@@ -420,6 +422,37 @@ class AccountControlService {
       accountId, status: mongoose.trusted({ $in: ['PENDING', 'TRIGGERED'] }),
     }).session(session);
     if (positions || orders) throw instantActivationConflict();
+  }
+
+  async activateTwoStep(accountId, command, tenantId) {
+    const key = String(accountId);
+    return this.commandQueue.run(key, async () => {
+      const result = await this.runTransaction(async session => {
+        const account = await this.accountModel.findById(key).session(session);
+        if (!twoStep.eligible(account) || String(account.tenantId) !== String(tenantId)
+          || account.ownerExternalRef !== command.ownerExternalRef || command.version !== twoStep.version
+          || twoStep.field(account, 'fundedAccountId') !== command.fundedAccountId
+          || Number(twoStep.field(account, 'phase')) !== command.phase) throw twoStep.conflict();
+        if (account.exposureV3) {
+          if (!twoStep.active(account) || account.exposureV3.receipt !== command.receipt) throw twoStep.conflict();
+          return { account, replay: true };
+        }
+        if (account.status !== 'ACTIVE' || !account.tradingEnabled || account.riskProcessingState !== 'RESOLVED'
+          || account.marginStopOutState === 'ACTIVE') return null;
+        const open = await this.positionModel.countDocuments({ accountId: key, status: 'OPEN' }).session(session);
+        const pending = await this.orderModel.countDocuments({
+          accountId: key, status: mongoose.trusted({ $in: ['RECEIVED','VALIDATING','ACCEPTED','PENDING','TRIGGERED','PARTIALLY_FILLED'] }),
+        }).session(session);
+        if (open || pending || compareDecimal(account.state.usedMargin, '0') !== 0) return null;
+        account.exposureV3 = { version: twoStep.version, receipt: command.receipt, activatedAt: new Date() };
+        account.policyExecutionRevision = Number(account.policyExecutionRevision || 0) + 1;
+        await account.save({ session });
+        return { account };
+      });
+      if (!result) return { status: 'WAITING' };
+      if (!result.replay) this.#emit('trading.account.updated', serializeControlledAccount(result.account));
+      return { status: 'ACTIVE', version: twoStep.version, activatedAt: result.account.exposureV3.activatedAt };
+    });
   }
 
   async transitionRiskPolicy(accountId, command = {}) {

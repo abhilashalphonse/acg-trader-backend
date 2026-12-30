@@ -1,4 +1,5 @@
 'use strict';
+const twoStep = require('./two-step-exposure');
 
 const { AppError } = require('../../shared/errors/app-error');
 const {
@@ -439,7 +440,7 @@ function validateMarginExposure({
 
   const configuredMarginUsage = enabledLimit(account, 'maxMarginUsagePercent');
   const instant = isInstantProduct(account?.metadata);
-  const maxMarginUsagePercent = instant ? instantMarginUsageCap(configuredMarginUsage) : configuredMarginUsage;
+  const maxMarginUsagePercent = instant ? instantMarginUsageCap(configuredMarginUsage) : twoStep.marginCap(account, configuredMarginUsage);
   const permittedAccountMargin = maxMarginUsagePercent
     ? divideDecimal(multiplyDecimal(projectedEquity, maxMarginUsagePercent), '100', { scale: 8, rounding: ROUNDING.HALF_UP })
     : projectedFreeMargin;
@@ -447,7 +448,7 @@ function validateMarginExposure({
     ? subtractDecimal(permittedAccountMargin, usedMargin)
     : '0';
   const projectedMarginUsagePercent = divideDecimal(multiplyDecimal(projectedUsedMargin, '100'), projectedEquity, { scale: 8, rounding: ROUNDING.HALF_UP });
-  const exceedsMarginCap = maxMarginUsagePercent && (instant
+  const exceedsMarginCap = maxMarginUsagePercent && (instant || twoStep.active(account)
     ? compareDecimal(multiplyDecimal(projectedUsedMargin, '100'), multiplyDecimal(projectedEquity, maxMarginUsagePercent)) > 0
     : compareDecimal(projectedMarginUsagePercent, maxMarginUsagePercent) > 0);
   if (exceedsMarginCap) {

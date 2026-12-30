@@ -1,4 +1,5 @@
 'use strict';
+const twoStep = require('./two-step-exposure');
 
 const {
   INSTANT_PRODUCT,
@@ -60,7 +61,7 @@ function serializeAccount(doc) {
       maxTotalVolume: decimalString(policy.maxTotalVolume),
       maxRiskPerTradePercent: decimalString(policy.maxRiskPerTradePercent),
       maxAggregateRiskPercent: decimalString(policy.maxAggregateRiskPercent),
-      maxMarginUsagePercent: isInstantProduct(metadata) ? instantMarginUsageCap(configuredMarginUsage) : configuredMarginUsage,
+      maxMarginUsagePercent: isInstantProduct(metadata) ? instantMarginUsageCap(configuredMarginUsage) : twoStep.marginCap(account, configuredMarginUsage),
       maxSingleOrderMarginPercentOfFree: decimalString(policy.maxSingleOrderMarginPercentOfFree),
       maxSymbolMarginPercentOfPermitted: decimalString(policy.maxSymbolMarginPercentOfPermitted),
       allowedSymbols: Array.isArray(policy.allowedSymbols) ? policy.allowedSymbols : [],
@@ -104,6 +105,7 @@ function accountCapabilities({ account, policy, metadata }) {
 
   return {
     policyVersion,
+    ...(twoStep.active(account) ? { exposureVersion: twoStep.version, goldLeverageCap: 25 } : {}),
     fundedV2Confirmed,
     optionalStopLoss: fundedV2Confirmed || instantOptionalStopLoss,
     manualLotWithoutStopLoss: fundedV2Confirmed || instantOptionalStopLoss,

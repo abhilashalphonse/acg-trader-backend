@@ -1,4 +1,5 @@
 'use strict';
+const twoStep = require('./two-step-exposure');
 
 const { AppError } = require('../../shared/errors/app-error');
 const {
@@ -65,14 +66,14 @@ function planMarketOpen({ account, instrument, quote, side, volume, stopLoss = n
     currencyConverter,
     nowMs,
   };
-  const instantOpeningPnl = isInstantProduct(account.metadata)
+  const preTradeOpeningPnl = isInstantProduct(account.metadata) || twoStep.active(account)
     ? calculateImmediateOpeningPnl(openingValuationInput)
     : null;
-  const instantProjectedState = instantOpeningPnl === null ? null : projectAccountAfterOpen({
+  const preTradeProjectedState = preTradeOpeningPnl === null ? null : projectAccountAfterOpen({
     account,
     requiredMargin,
     commission,
-    immediateOpeningPnl: instantOpeningPnl,
+    immediateOpeningPnl: preTradeOpeningPnl,
   });
   const firmRisk = validatePreTradeRiskPolicy({
     account,
@@ -84,7 +85,7 @@ function planMarketOpen({ account, instrument, quote, side, volume, stopLoss = n
     stopLoss: normalizedStopLoss,
     requiredMargin,
     openingCommission: commission,
-    projectedExecutionEquity: instantProjectedState?.equity ?? null,
+    projectedExecutionEquity: preTradeProjectedState?.equity ?? null,
     closingCommission: estimatedCloseCommission,
     riskBudget,
     exposure,
@@ -92,8 +93,8 @@ function planMarketOpen({ account, instrument, quote, side, volume, stopLoss = n
     currencyConverter,
     nowMs,
   });
-  const immediateOpeningPnl = instantOpeningPnl ?? calculateImmediateOpeningPnl(openingValuationInput);
-  const projectedAccountState = instantProjectedState ?? projectAccountAfterOpen({
+  const immediateOpeningPnl = preTradeOpeningPnl ?? calculateImmediateOpeningPnl(openingValuationInput);
+  const projectedAccountState = preTradeProjectedState ?? projectAccountAfterOpen({
     account,
     requiredMargin,
     commission,
@@ -393,7 +394,7 @@ function calculateRequiredMargin({ account, instrument, volume, fillPrice, curre
   const marginCurrency = String(instrument.marginCurrency || instrument.quoteCurrency || '').toUpperCase();
   const accountLeverage = Number(account.leverage);
   const instrumentLeverage = Number(instrument.defaultLeverage);
-  const productCap = isInstantProduct(account.metadata) ? instantLeverageCap(instrument) : Infinity;
+  const productCap = isInstantProduct(account.metadata) ? instantLeverageCap(instrument) : twoStep.leverageCap(account, instrument);
   const effectiveLeverage = Math.min(accountLeverage, instrumentLeverage, productCap);
   if (!Number.isFinite(effectiveLeverage) || effectiveLeverage <= 0) {
     throw new AppError('No valid leverage is configured for margin calculation', { statusCode: 409, code: 'INVALID_LEVERAGE' });

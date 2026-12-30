@@ -1,4 +1,5 @@
 'use strict';
+const twoStep = require('./two-step-exposure');
 
 const mongoose = require('mongoose');
 const { AppError } = require('../../shared/errors/app-error');
@@ -37,6 +38,7 @@ class ValuationEngine {
     this.positions = new Map();
     this.positionValuations = new Map();
     this.accountBases = new Map();
+    this.exposureAlerts = new Set();
     this.accountValuations = new Map();
     this.positionsBySymbol = new Map();
     this.positionsByAccount = new Map();
@@ -92,6 +94,7 @@ class ValuationEngine {
     this.positions.clear();
     this.positionValuations.clear();
     this.accountBases.clear();
+    this.exposureAlerts.clear();
     this.accountValuations.clear();
     this.positionsBySymbol.clear();
     this.positionsByAccount.clear();
@@ -416,6 +419,17 @@ class ValuationEngine {
       valuedAtMs: Date.now(),
     };
     this.accountValuations.set(String(accountId), valuation);
+    if (base.monitorExposure && valuation.valuationStatus === 'LIVE') {
+      // Observation must never affect valuation, order acceptance or breach decisions.
+      try {
+        const key = String(accountId);
+        if (!twoStep.atLossThreshold(base.initialBalance, valuation)) this.exposureAlerts.delete(key);
+        else if (!this.exposureAlerts.has(key)) {
+          this.exposureAlerts.add(key);
+          this.logger?.info({ accountId: key, policy: twoStep.version, observedAt: valuation.valuedAtMs }, 'Two-step floating loss reached 3% (monitor only)');
+        }
+      } catch { /* telemetry is best effort */ }
+    }
     if (emit) this.eventBus.emit('valuation.account.updated', clone(valuation));
     return valuation;
   }
@@ -430,6 +444,8 @@ function normalizeAccount(account) {
   return {
     id: String(account?.id || account?._id || account?.accountId || ''),
     _id: account?._id,
+    monitorExposure: twoStep.active(account) || account?.capabilities?.exposureVersion === twoStep.version,
+    initialBalance: valueString(state.initialBalance, '0'),
     accountCode: account?.accountCode || null,
     currency: account?.currency || null,
     financialRevision: Number(account?.financialRevision || 0),

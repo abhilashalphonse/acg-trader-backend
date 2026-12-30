@@ -1,4 +1,5 @@
 'use strict';
+const twoStep = require('./two-step-exposure');
 const { policyMetadata, attachPolicyEvidence } = require('./policy-evidence');
 const { isInstantProduct } = require('./instant-execution-policy');
 
@@ -168,8 +169,8 @@ class PendingOrderService {
           });
 
           const policyDecision = await this.tradingPermissionPolicyService?.authorizeExecution({ account, instrument, session, action: 'PENDING_CREATE', referenceId: normalized.clientOrderId });
-          if (account.instantRisk) {
-            // Share the account write fence with scaling even when news enforcement is off.
+          if (account.instantRisk || twoStep.eligible(account)) {
+            // Serialize pending creation with scaling and flat-account exposure activation.
             account.policyExecutionRevision = Number(account.policyExecutionRevision || 0) + 1;
             await account.save({ session });
           }

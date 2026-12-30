@@ -89,6 +89,11 @@ const tradingAccountSchema = new Schema({
   federationEnabled: { type: Boolean, default: true, index: true },
   provisioningContractHash: { type: String, default: null, immutable: true },
   financialRevision: { type: Number, default: 0, min: 0 },
+  exposureV3: { type: new mongoose.Schema({
+    version: { type: String, enum: ['ACG_2STEP_V3'], required: true },
+    receipt: { type: String, required: true },
+    activatedAt: { type: Date, required: true },
+  }, { _id: false }), default: undefined },
   policyExecutionRevision: { type: Number, default: 0, min: 0 },
   executionRestrictions: { type: [new Schema({
     deadlineId: { type: String, required: true }, symbol: { type: String, required: true },
