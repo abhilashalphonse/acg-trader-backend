@@ -20,6 +20,8 @@ const candleSchema = new Schema({
   synthetic: { type: Boolean, default: false },
   source: { type: String, enum: ['LIVE', 'SYNTHETIC', 'BACKFILL', 'CANONICAL_BACKFILL', 'HYDRATED', 'CORRECTION'], default: 'LIVE' },
   provider: { type: String, default: null },
+  // First pre-correction values. Kept private and subject to the same retention as the bar.
+  mt5Original: { type: Schema.Types.Mixed, select: false },
   expiresAt: { type: Date, default: null },
 }, {
   timestamps: true,

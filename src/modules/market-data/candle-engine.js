@@ -19,8 +19,31 @@ const DEFAULT_SYNTHETIC_TIMEFRAMES = Object.freeze(['1s', '5s', '15s', '30s', '1
 // in the next bucket still rolls the bar immediately, using broker time.
 const MT5_POLL_GRACE_MS = 1000;
 
-async function persistCandleToMongo(candle) {
+async function persistCandleToMongo(candle, stored = null) {
   const openTime = new Date(candle.openTimeMs);
+  if (candle.provider === 'mt5' && candle.source === 'CORRECTION') {
+    // Atomically preserve the first pre-image. A correction cannot insert a
+    // missing candle, revive an expired one or replace another provider's data.
+    const filter = {
+      symbol: candle.symbol, timeframe: candle.timeframe, openTime,
+      closeTime: new Date(candle.closeTimeMs), provider: 'mt5', complete: true, synthetic: false,
+      $or: [{ expiresAt: null }, { expiresAt: { $gt: new Date() } }],
+    };
+    if (stored) Object.assign(filter, { _id: stored._id, updatedAt: stored.updatedAt });
+    const decimal = value => Candle.base.Types.Decimal128.fromString(String(value));
+    const result = await Candle.collection.updateOne(filter, [{ $set: {
+      mt5Original: { $ifNull: ['$mt5Original', {
+        open: '$open', high: '$high', low: '$low', close: '$close', tickCount: '$tickCount',
+        providerVolume: '$providerVolume', source: '$source', updatedAt: '$updatedAt',
+      }] },
+      open: decimal(candle.open), high: decimal(candle.high),
+      low: decimal(candle.low), close: decimal(candle.close),
+      tickCount: candle.tickCount,
+      providerVolume: candle.providerVolume == null ? '$providerVolume' : decimal(candle.providerVolume),
+      source: 'CORRECTION', updatedAt: '$$NOW',
+    } }], { upsert: false });
+    return result.matchedCount === 1;
+  }
   await Candle.updateOne(
     { symbol: candle.symbol, timeframe: candle.timeframe, openTime },
     {
@@ -486,18 +509,18 @@ class CandleEngine {
     }
   }
 
-  async reconcileCompletedCandle(symbol, timeframe, correctedBar, { reason = 'provider-correction' } = {}) {
+  async reconcileCompletedCandle(symbol, timeframe, correctedBar, { reason = 'provider-correction', stored = null } = {}) {
     const canonical = normalizeSymbol(symbol);
     const state = this.#state(canonical, timeframe);
     const operation = state.correctionQueue.catch(() => {}).then(() =>
-      this.#applyCompletedCorrection(state, canonical, timeframe, correctedBar, reason));
+      this.#applyCompletedCorrection(state, canonical, timeframe, correctedBar, reason, stored));
     state.correctionQueue = operation;
     this.pendingWrites.add(operation);
     operation.then(() => this.pendingWrites.delete(operation), () => this.pendingWrites.delete(operation));
     return operation;
   }
 
-  async #applyCompletedCorrection(state, canonical, timeframe, correctedBar, reason) {
+  async #applyCompletedCorrection(state, canonical, timeframe, correctedBar, reason, stored) {
     const openTimeMs = Number(correctedBar?.openTimeMs);
     const stepMs = TIMEFRAME_MS[timeframe];
     if (!Number.isFinite(openTimeMs) || !stepMs) return null;
@@ -506,7 +529,12 @@ class CandleEngine {
     // They can revise a finalized bucket, but can never replace/reopen the
     // current active bucket or move the finalized frontier forward.
     if (state.current && openTimeMs >= state.current.openTimeMs) return null;
-    if (state.lastClosedOpenTimeMs == null || openTimeMs > state.lastClosedOpenTimeMs) return null;
+    if (stored) {
+      if (!stored._id || !stored.updatedAt || stored.provider !== 'mt5' || correctedBar.provider !== 'mt5'
+        || stored.symbol !== canonical || stored.timeframe !== timeframe || stored.synthetic || !stored.complete
+        || +stored.openTime !== openTimeMs || +stored.closeTime !== openTimeMs + stepMs
+        || openTimeMs + stepMs > Date.now()) return null;
+    } else if (state.lastClosedOpenTimeMs == null || openTimeMs > state.lastClosedOpenTimeMs) return null;
 
     if ([correctedBar.open, correctedBar.high, correctedBar.low, correctedBar.close]
       .some(value => value == null || String(value).trim() === '')) return null;
@@ -546,7 +574,7 @@ class CandleEngine {
         || (!Number.isFinite(left) && !Number.isFinite(right));
     };
     if (
-      previous
+      !stored && previous
       && sameNumber(previous.open, candle.open)
       && sameNumber(previous.high, candle.high)
       && sameNumber(previous.low, candle.low)
@@ -560,8 +588,8 @@ class CandleEngine {
       return serializeCandle(previous);
     }
 
-    if (this.persistTimeframes.has(timeframe)) {
-      await this.#queuePersistence(state, candle);
+    if (stored || this.persistTimeframes.has(timeframe)) {
+      if (await this.#queuePersistence(state, candle, stored) === false) return null;
     }
     this.#touchState(state, candle);
     if (openTimeMs === state.lastClosedOpenTimeMs) {
@@ -570,7 +598,9 @@ class CandleEngine {
     }
 
     const publicCandle = serializeCandle(candle);
-    this.eventBus.emit('market.candle.corrected', { ...publicCandle, reason });
+    // Older audit repairs invalidate history without replaying old prices to
+    // real-time alert listeners. The last displayed close still needs a refresh.
+    if (!stored || previous) this.eventBus.emit('market.candle.corrected', { ...publicCandle, reason });
 
     return publicCandle;
   }
@@ -882,12 +912,12 @@ class CandleEngine {
     }
   }
 
-  #queuePersistence(state, candle) {
+  #queuePersistence(state, candle, stored = null) {
     let write;
     if (state.persistenceQueue) {
-      write = state.persistenceQueue.catch(() => {}).then(() => this.persistCandle(candle));
+      write = state.persistenceQueue.catch(() => {}).then(() => this.persistCandle(candle, stored));
     } else {
-      try { write = Promise.resolve(this.persistCandle(candle)); }
+      try { write = Promise.resolve(this.persistCandle(candle, stored)); }
       catch (error) { write = Promise.reject(error); }
     }
     state.persistenceQueue = write;

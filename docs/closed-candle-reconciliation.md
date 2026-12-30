@@ -1,35 +1,33 @@
-# Five-minute candle finalization
+# Closed candle reconciliation
 
-The live engine builds the active candle from streamed provider prices. A worker listens to `market.candle.closed` and checks Twelve Data forex and MT5 forex and metal M5 bars independently of browser history requests.
+ACG builds the active candle from broker ticks. After it closes, the backend asks the mapped broker for that exact interval. The worker runs without a browser session. It never writes to the broker or the quote and execution streams.
 
-The MT5 timer allows one second for the final poll to arrive. The first tick in a new interval still closes the prior bar immediately. Broker timestamps determine which bar receives each price. An opening gap stays visible, and intervals without ticks stay empty.
+## Coverage and timing
 
-For MT5, each check requests native M5 rates from the mapped broker symbol. Exactly one valid record must match the closed interval. A mapping change cancels the check. The engine uses the broker's OHLC and positive tick count when available. It keeps the prior count if MT5 omits it. This path does not change quotes, spreads or execution prices.
+- MT5 checks all mapped instruments on 1m, 5m, 15m, 30m, 1h, 4h, 1d and 1w. The history adapter uses native rates through 1h and groups hourly rates into UTC 4h, daily and Monday-based weekly intervals. Twelve Data still checks forex M5 only.
+- The timer allows one second for a delayed MT5 poll. The first tick in a new interval still closes the prior bar immediately. Broker timestamps determine which bar receives each price.
+- The first check is due 15 seconds after close. A second check is due after 75 seconds. Missing or invalid responses can retry after 180 and 600 seconds. Due times are minimums. A busy queue or a slow broker can delay checks.
+- Requests bypass the chart history cache. A correction requires a single matching, valid, completed bar. A symbol mapping change cancels the job. The worker never fills empty intervals or forces one open to equal the previous close. A positive broker count replaces the local count. Missing broker counts leave the count intact.
+- One worker per runtime serializes history work. MT5 starts at most eight jobs per second by default. Twelve Data retains its separate one-second minimum. A job may request additional history pages or confirmation. Pending work is bounded at 4,000 candles. Failed or dropped checks leave the observed data in place.
 
-- Requests bypass the history cache and use an exclusive close-time cursor plus an exact open-time match.
-- Checks are scheduled 15 and 75 seconds after close. Failed or missing/invalid/explicitly incomplete responses retry at 180 and 600 seconds. These delays allow publication to settle; they are not a provider guarantee of finality.
-- Requests are serialized, spaced at least one second apart, and deduplicated per symbol/timeframe/open time. Backlogs can delay scheduled checks. The pending queue is bounded at 2,000 entries. A failed final attempt leaves the live-built candle unchanged and emits a warning.
-- Valid changed OHLC passes through the existing durable correction queue, then `market.candle.corrected` is broadcast. The active candle is never replaced by a completed-bar correction. Matching checks do not emit another correction.
-- Cache invalidation is limited to the corrected provider/symbol/timeframe, including pending cache fills. Connected frontend charts already refresh authoritative history on the correction event.
-- Each market runtime has its own queue. Pending jobs do not survive process restarts. Normal history loading remains the recovery path.
+## Restart recovery and storage
 
-Configuration:
+A background audit rotates through the MT5 series on the same lane. It starts at the most recent stored closes after a restart. Each series has its own cursor. The audit requests one bounded page of existing records per turn and confirms proposed changes against a second history read. It skips pending closes and checks up to 12 corrections per turn. Later passes revisit expired retries and broker revisions. If a series has no persisted candles, the audit does not create any. Its closed live candles and on-demand broker history still use the same price basis.
+
+The first MT5 correction saves the original OHLC, volumes, source and update time in the private mt5Original field of the same record as part of the atomic write. The original expires with the candle. This is a per-record recovery aid. Independent database backups remain necessary. Updates require a matching complete, unexpired MT5 record. Audit writes also match the record ID and version timestamp. A conflict defers repair to a later pass.
+
+Corrections invalidate the affected history cache. Live corrections refresh subscribed charts. Background repairs older than the last closed candle do not replay old prices to live alert listeners. An open chart may need its next history refresh to show those older repairs.
+
+## Operations
+
+The production defaults are shown below.
 
 ```text
 MARKET_CLOSED_CANDLE_RECONCILIATION_ENABLED=true
 MARKET_CLOSED_CANDLE_REQUEST_INTERVAL_MS=1000
+MARKET_MT5_CANDLE_REQUEST_INTERVAL_MS=125
 ```
 
-The request interval only paces this worker, not all application API traffic. Check the subscription's API budget before increasing its scope. Market status exposes `closedCandleReconciliation` counters for requests, successful checks, failures, drops and pending work.
+Check closedCandleReconciliation in /v1/market/status. The top-level counters cover close checks. The audit counters cover stored pages, including missing broker matches and conflicts. The checkedByTimeframe values count comparisons, including rechecks. Failed attempts can recover. Watch for sustained queue growth, repeated audit failures, drops or exhausted checks.
 
-## Verification
-
-Unit tests drive a real candle engine with sparse ticks and mocked finalized provider bars. They verify exact OHLC parity, persistence-before-broadcast through the existing correction path, retries, repeated publication, request pacing, shutdown and cache invalidation. They do not certify a deployed provider stream.
-
-For a live, read-only REST comparison, configure `TWELVE_DATA_API_KEY` and `ACG_TRADER_API_BASE` and run:
-
-```text
-npm run diagnostic:candle-parity -- GBPUSD
-```
-
-The diagnostic compares six overlapping completed M5 bars at least 90 seconds old. It prints numeric differences and exits nonzero for mismatches or unavailable data. It calls ACG's history endpoint, so it is a REST parity check; use the worker tests and correction events to verify unattended chart finalization. Provider revisions after the verification window and exhausted requests remain observable limitations.
+Run node --test tests/market-data/*.test.js. The real MongoDB write test also runs in the isolated release validation replica set. For the legacy Twelve Data M5 check, configure TWELVE_DATA_API_KEY and ACG_TRADER_API_BASE and run npm run diagnostic:candle-parity -- GBPUSD.

@@ -7,6 +7,7 @@ const { InstrumentRegistry } = require('./instrument-registry');
 const { QuoteStore } = require('./quote-store');
 const { CandleEngine } = require('./candle-engine');
 const { ClosedCandleReconciler } = require('./closed-candle-reconciler');
+const { Mt5HistoryAudit } = require('./mt5-history-audit');
 const { TwelveDataAdapter } = require('./adapters/twelve-data.adapter');
 const { AccelpixAdapter } = require('./adapters/accelpix.adapter');
 const { Mt5Adapter } = require('./adapters/mt5.adapter');
@@ -46,10 +47,13 @@ function createMarketRuntime() {
     ? new MultiProviderAdapter({ adapters: providers, logger }) : providers['twelve-data'];
   const candleEngine = new CandleEngine({ eventBus, timeframes: env.market.candleTimeframes, persistTimeframes: env.market.persistTimeframes, flushIntervalMs: env.market.candleFlushIntervalMs, maxSyntheticGapBars: env.market.maxSyntheticGapBars, instrumentRegistry, logger });
   const historyService = new MarketHistoryService({ adapter, instrumentRegistry, persistTimeframes: env.market.persistTimeframes, logger });
+  const invalidateHistory = (symbol, timeframe) => historyService.invalidateSeries(symbol, timeframe);
   const closedCandleReconciler = new ClosedCandleReconciler({
     eventBus, adapter, instrumentRegistry, candleEngine, logger,
     requestIntervalMs: env.market.closedCandleRequestIntervalMs,
-    invalidateHistory: (symbol, timeframe) => historyService.invalidateSeries(symbol, timeframe),
+    mt5IntervalMs: env.market.mt5CandleRequestIntervalMs,
+    invalidateHistory,
+    audit: providers.mt5 ? new Mt5HistoryAudit({ adapter, instrumentRegistry, candleEngine, invalidateHistory, logger }) : null,
   });
   const dayChangeService = new DayChangeService({ adapter, instrumentRegistry, quoteStore, eventBus, logger });
   const gateway = new MarketGateway({
