@@ -31,7 +31,7 @@
     "express": "^5.1.0",
     "express-rate-limit": "^7.5.1",
     "helmet": "^8.1.0",
-    "mongoose": "9.13.3",
+    "mongoose": "9.13.5",
     "pino": "^9.9.0",
     "pino-http": "^10.5.0",
     "web-push": "^3.6.7",
