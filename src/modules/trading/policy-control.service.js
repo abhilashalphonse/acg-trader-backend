@@ -10,9 +10,9 @@ const auditSchema = new mongoose.Schema({ tenantId: { type: mongoose.Schema.Type
   revision: Number, newsDisabled: Boolean, weekendDisabled: Boolean, reason: String, actor: String,
 }, { timestamps: { createdAt: true, updatedAt: false }, versionKey: false });
 auditSchema.index({ tenantId: 1, revision: 1 }, { unique: true });
-auditSchema.pre('save', function(next) { next(this.isNew ? undefined : new Error('Policy control audit is immutable')); });
+auditSchema.pre('save', function() { if (!this.isNew) throw new Error('Policy control audit is immutable'); });
 for (const operation of ['updateOne', 'updateMany', 'findOneAndUpdate', 'replaceOne', 'findOneAndReplace']) {
-  auditSchema.pre(operation, function(next) { next(new Error('Policy control audit is immutable')); });
+  auditSchema.pre(operation, function() { throw new Error('Policy control audit is immutable'); });
 }
 const PolicyControl = mongoose.models.PolicyControl || mongoose.model('PolicyControl', schema);
 const PolicyControlAudit = mongoose.models.PolicyControlAudit || mongoose.model('PolicyControlAudit', auditSchema);
