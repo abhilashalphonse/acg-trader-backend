@@ -7,9 +7,13 @@ const version = 'ACG_2STEP_V3';
 const field = (account, key) => account?.metadata?.get?.(key) ?? account?.metadata?.[key];
 
 function eligible(account) {
-  return account?.accountType === 'CHALLENGE' && !account.instantRisk && !isInstantProduct(account.metadata)
-    && field(account, 'challengeType') === 'TWO_STEP'
-    && !!field(account, 'fundedAccountId') && ['1','2'].includes(String(field(account, 'phase')));
+  if (!account || account.instantRisk || isInstantProduct(account.metadata)
+    || field(account, 'challengeType') !== 'TWO_STEP' || !field(account, 'fundedAccountId')) return false;
+  const phase = String(field(account, 'phase'));
+  const declared = field(account, 'accountType');
+  if (declared && declared !== account.accountType) return false;
+  if (account.accountType === 'FUNDED') return phase === '2';
+  return account.accountType === 'CHALLENGE' && (phase === '1' || phase === '2');
 }
 function active(account) {
   return eligible(account) && account.exposureV3?.version === version && !!account.exposureV3.activatedAt;

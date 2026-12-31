@@ -429,7 +429,8 @@ class AccountControlService {
     return this.commandQueue.run(key, async () => {
       const result = await this.runTransaction(async session => {
         const account = await this.accountModel.findById(key).session(session);
-        if (!twoStep.eligible(account) || String(account.tenantId) !== String(tenantId)
+        if (!twoStep.eligible(account) || account.accountType !== (command.accountType ?? 'CHALLENGE')
+          || String(account.tenantId) !== String(tenantId)
           || account.ownerExternalRef !== command.ownerExternalRef || command.version !== twoStep.version
           || twoStep.field(account, 'fundedAccountId') !== command.fundedAccountId
           || Number(twoStep.field(account, 'phase')) !== command.phase) throw twoStep.conflict();

@@ -265,7 +265,8 @@ function createAccountControlRouter(runtime, authService) {
     const accountId = parseId(req.params.accountId);
     await assertTenantAccount(runtime, req.servicePrincipal.tenantId, accountId);
     const command = parse(z.object({
-      version: z.literal('ACG_2STEP_V3'), receipt: z.string().regex(/^[a-f0-9]{64}$/),
+      version: z.literal('ACG_2STEP_V3'), accountType: z.enum(['CHALLENGE','FUNDED']).default('CHALLENGE'),
+      receipt: z.string().regex(/^[a-f0-9]{64}$/),
       fundedAccountId: z.string().min(1), ownerExternalRef: z.string().min(1), phase: z.union([z.literal(1), z.literal(2)]),
     }).strict(), req.body);
     res.json(await runtime.accountControlService.activateTwoStep(accountId, command, req.servicePrincipal.tenantId));

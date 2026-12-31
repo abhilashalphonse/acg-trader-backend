@@ -14,7 +14,7 @@ const base = () => ({
 });
 const enrolled = () => ({ ...base(), exposureV3: {...grant,activatedAt:new Date()} });
 const gold={symbol:'XAUUSD',contractSize:'100',defaultLeverage:50,quoteCurrency:'USD'};
-test('gold margin doubles only for enrolled challenges, and stricter limits survive',()=>{
+test('gold margin doubles only for enrolled 2-Step accounts, and stricter limits survive',()=>{
   const margin = account => Number(calculateRequiredMargin({account,instrument:gold,volume:'0.1',fillPrice:'4000'}));
   assert.equal(margin(base()),800);
   const a=enrolled();
@@ -60,10 +60,10 @@ test('activation waits for both books, binds identity, replays once and never ch
   assert.equal(saves,1);
   assert.equal(JSON.stringify(account.state),before);
 });
-test('market and pending checks reject excess, including spread at fill, but allow a partial or full exit',()=>{
+for (const factory of [enrolled,master]) test(factory.name + ' market and pending checks reject excess, including spread at fill, but allow a partial or full exit',()=>{
   const {planMarketOpen,planMarketClose}=require('../../src/modules/trading/execution-planner');
   const {planPendingOrder}=require('../../src/modules/trading/pending-order-planner');
-  const account=enrolled();
+  const account=factory();
   Object.assign(account.state,{dailyStartEquity:'5000',realizedPnlToday:'0',floatingPnl:'0',usedMargin:'900',freeMargin:'4100'});
   const instrument={...gold,status:'ACTIVE',executionEnabled:true,tickSize:'0.01',minVolume:'0.01',maxVolume:'100',volumeStep:'0.01',commissionPerLot:'0',maxQuoteAgeMs:5000};
   const quote={symbol:'XAUUSD',bid:3999,ask:4000,sequence:42,receivedAtMs:10000,isStale:false};
@@ -75,4 +75,57 @@ test('market and pending checks reject excess, including spread at fill, but all
   const position={accountId:'trader',symbol:'XAUUSD',side:'BUY',status:'OPEN',openVolume:'0.2',entryPrice:'4000',contractSize:'100',volumeStep:'0.01',quoteCurrency:'USD',margin:'3200'};
   assert.equal(planMarketClose({...input,position}).remainingVolume,'0.1');
   assert.equal(planMarketClose({...input,position,volume:null}).remainingVolume,'0');
+});
+
+function master() {
+  const account = enrolled();
+  account.accountType = 'FUNDED';
+  account.metadata.set('phase', '2');
+  account.metadata.set('accountType', 'FUNDED');
+  return account;
+}
+
+test('Master requires two-step provenance and a grant, with no change to other products', () => {
+  const a = master();
+  const margin = account => Number(calculateRequiredMargin({account,instrument:gold,volume:'0.1',fillPrice:'4000'}));
+  assert.equal(margin(a),1600);
+  assert.equal(serializeAccount(a).capabilities.exposureVersion, v3.version);
+  assert.equal(serializeAccount(a).riskPolicy.maxMarginUsagePercent,'50');
+  assert.equal(v3.leverageCap(a,{symbol:'EURUSD'}),Infinity);
+  assert.equal(v3.marginCap(a,'30'),'30');
+  assert.equal(margin({...a,exposureV3:undefined}),800);
+  assert.equal(v3.active({...a,instantRisk:{}}),false);
+  for(const [key,value] of [['phase','1'],['challengeType','ONE_STEP'],['accountType','CHALLENGE'],['fundedAccountId','']]) {
+    const invalid=master();
+    invalid.metadata.set(key,value);
+    assert.equal(v3.active(invalid),false);
+  }
+  const input={...a,metadata:Object.fromEntries(a.metadata)};
+  Object.assign(input.metadata,{exposureReceipt:grant.receipt,exposureVersion:v3.version});
+  assert.equal(v3.provision(input).exposureV3.receipt,grant.receipt);
+  input.metadata.challengeType='ONE_STEP';
+  assert.throws(()=>v3.provision(input),{code:'EXPOSURE_CONFLICT'});
+});
+
+test('Master activation rejects a phase 2 command and waits for orders, positions and reserved margin',async()=>{
+  const a=master();
+  delete a.exposureV3;
+  let positions=1, orders=0, saves=0;
+  a.save=async()=>{saves++};
+  const svc=new AccountControlService({commandQueue:{run:(_,fn)=>fn()},runTransaction:fn=>fn({}),
+    accountModel:{findById:()=>({session:()=>a})},
+    positionModel:{countDocuments:()=>({session:()=>positions})},
+    orderModel:{countDocuments:()=>({session:()=>orders})}});
+  const activate=accountType=>svc.activateTwoStep('trader',{...grant,phase:2,accountType},'tenant');
+  await assert.rejects(activate('CHALLENGE'),{code:'EXPOSURE_CONFLICT'});
+  await assert.rejects(activate(undefined),{code:'EXPOSURE_CONFLICT'});
+  assert.equal((await activate('FUNDED')).status,'WAITING');
+  positions=0; orders=1;
+  assert.equal((await activate('FUNDED')).status,'WAITING');
+  orders=0; a.state.usedMargin='1';
+  assert.equal((await activate('FUNDED')).status,'WAITING');
+  a.state.usedMargin='0';
+  assert.equal((await activate('FUNDED')).status,'ACTIVE');
+  assert.equal((await activate('FUNDED')).status,'ACTIVE');
+  assert.equal(saves,1);
 });
